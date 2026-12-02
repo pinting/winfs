@@ -1,0 +1,1261 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Copyright (C) 2026 Dénes Tornyi
+"""WinLUKS integration tests (make test-winluks).
+
+Runs in the Windows 11 VM (vm/) against containers made on the host by
+cryptsetup; every result is checked by independent tools on the host (see
+winluks_testlib.py). Disks are hot-plugged as USB storage, some through
+nbd_cache_server.py, a disk with a volatile write cache that really loses unflushed
+writes on a simulated power cut.
+
+usage: winluks_test.py [--only T1,T5] [--skip T16] [--list] [--no-deploy] [--keep-going]
+                       [--verifier] [--seed N]
+
+--verifier runs the suite (minus the power-cut and reboot tests) with Driver Verifier
+enabled on winluks.sys, then a low-resources simulation pass.
+"""
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+import traceback
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from winluks_testlib import *  # noqa: E402,F403
+
+PW = "correct horse battery 7"
+FAST_KDF = ["--pbkdf", "pbkdf2", "--pbkdf-force-iterations", "1000"]
+TREE_GUEST = r"C:\wltree"
+RESULTS = os.path.join(WORK, "results.json")
+
+
+def luks2(cipher="aes-xts-plain64", key=512, sector=4096, kdf=None, extra=()):
+    return (["--type", "luks2", "--cipher", cipher, "--key-size", str(key), "--sector-size", str(sector), "--hash", "sha256"] +
+            (kdf if kdf is not None else FAST_KDF) + list(extra))
+
+
+def luks1(cipher="aes-xts-plain64", key=512, hash="sha256", extra=()):
+    return ["--type", "luks1", "--cipher", cipher, "--key-size", str(key), "--hash", hash, "--pbkdf-force-iterations", "1000"] + list(extra)
+
+
+class Fail(Exception):
+    pass
+
+
+def expect(cond, msg):
+    if not cond:
+        raise Fail(msg)
+
+
+TESTS = []
+
+
+def test(name, title, reboots=False, verifier=True):
+    def reg(fn):
+        TESTS.append({"name": name, "title": title, "fn": fn, "reboots": reboots, "verifier": verifier})
+        return fn
+    return reg
+
+
+# ---------------------------------------------------------------------------
+# Test context
+# ---------------------------------------------------------------------------
+
+class Ctx:
+    def __init__(self, vm, seed):
+        self.vm = vm
+        self.seed = seed
+        self.protected = []     # (description, image, offset, length, sha256)
+        self.cache_disks = []
+        self.letters = iter("PQRSTUVWXY")
+
+    # ---- images ----
+
+    def container(self, name, fmt, payload, plain=None, pw=PW, data_offset=DATA_OFFSET):
+        return Container(name, os.path.join(WORK, name + ".luks"), pw.encode(), fmt, payload, data_offset).create(plain)
+
+    def ntfs_container(self, name, fmt, payload, files=None, sector=None, label=None):
+        """A container holding an NTFS made by mkntfs (with the container's sector size)."""
+        sec = sector or (512 if "luks1" in fmt else int(fmt[fmt.index("--sector-size") + 1]))
+        plain = os.path.join(WORK, name + "_plain.img")
+        mkntfs(plain, payload, label or name[:20].upper(), sector=sec, files=files)
+        c = self.container(name, fmt, payload, plain)
+        os.unlink(plain)
+        return c
+
+    def pattern_container(self, name, fmt, payload, seed):
+        plain = os.path.join(WORK, name + "_plain.img")
+        write_pattern_image(plain, payload, seed)
+        c = self.container(name, fmt, payload, plain)
+        os.unlink(plain)
+        return c
+
+    def protect(self, desc, image, offset=0, length=DATA_OFFSET):
+        """The header area must be byte-for-byte unchanged when the test ends."""
+        self.protected.append((desc, image, offset, length, region_sha256(image, offset, length)))
+
+    # ---- guest ----
+
+    def attach(self, ident, image, **kw):
+        serial = "WL" + ident.upper()
+        self.vm.attach(ident, image, serial=serial, **kw)
+        n = self.vm.wait_disk(serial)
+        if kw.get("nbd"):
+            self.vm.enable_write_cache(serial)
+            n = self.vm.wait_disk(serial)
+        return n
+
+    def cache_disk(self, ident, image, atom=4096):
+        cd = CacheDisk(ident, image, atom)
+        self.cache_disks.append(cd)
+        return cd
+
+    def open(self, dev, pw=PW, args="", expect_rc=0):
+        rc, out = self.vm.winluks(f"open {dev} {args}", passphrase=pw, timeout=600)
+        expect(rc == expect_rc, f"open {dev} {args}: exit code {rc}, expected {expect_rc}:\n{out}")
+        if rc != 0:
+            return None, None, out
+        vol = self.vm.volume_number(out)
+        m = re.search(r" as ([A-Z]):", out)
+        return vol, (m.group(1) if m else None), out
+
+    def close(self, target, force=False, expect_rc=0):
+        rc, out = self.vm.winluks(f"close {target}" + (" --force" if force else ""), timeout=600)
+        expect(rc == expect_rc, f"close {target}: exit code {rc}, expected {expect_rc}:\n{out}")
+        return out
+
+    def letter(self):
+        return next(self.letters)
+
+    def sha(self, path):
+        code, out, err = self.vm.ps(
+            f"$f = [IO.File]::Open('{path}', 'Open', 'Read', 'ReadWrite, Delete')\n"
+            "try { $h = [Security.Cryptography.SHA256]::Create().ComputeHash($f); -join ($h | ForEach-Object { $_.ToString('x2') }) }"
+            " finally { $f.Close() }", timeout=600)
+        expect(code == 0, f"hashing {path} failed: {err}")
+        return out.strip()
+
+    def chkdsk(self, letter):
+        code, out, err = self.vm.ps(f"chkdsk {letter}: 2>&1 | Out-String -Width 200; \"CHKDSK_RC=$LASTEXITCODE\"", timeout=1800)
+        m = re.search(r"CHKDSK_RC=(\d+)", out)
+        ok = m is not None and m.group(1) == "0" and "found no problems" in out
+        return ok, out
+
+    def expect_chkdsk(self, letter):
+        ok, out = self.chkdsk(letter)
+        expect(ok, f"chkdsk {letter}: reported problems:\n{out[-3000:]}")
+
+    def status(self):
+        rc, out = self.vm.winluks("status", timeout=120)
+        return out
+
+    def copy_tree(self, letter, sub="tree"):
+        code, out, err = self.vm.ps(f"robocopy {TREE_GUEST} {letter}:\\{sub} /E /R:0 /W:0 /NFL /NDL /NJH /NP; \"RC=$LASTEXITCODE\"",
+                                    timeout=1800)
+        m = re.search(r"RC=(\d+)", out)
+        expect(m and int(m.group(1)) < 8, f"robocopy to {letter}: failed:\n{out[-2000:]}")
+
+    def spawn_tool(self, cmd, out_file):
+        return self.vm.spawn(f"cmd /c {cmd} > {out_file} 2>&1")
+
+    def wait_pids(self, pids, timeout):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if not any(self.vm.alive(p) for p in pids):
+                return
+            time.sleep(5)
+        raise Fail(f"processes {pids} still running after {timeout} s")
+
+    def guest_text(self, path):
+        code, out, _ = self.vm.ps(f"Get-Content -Raw -LiteralPath '{path}' -ErrorAction SilentlyContinue", timeout=120)
+        return out
+
+    def ack_count(self, path):
+        text = self.guest_text(path)
+        acked = [int(l.split()[1]) for l in text.splitlines() if l.startswith("E ") and len(l.split()) == 2]
+        return acked[-1] if acked else 0, text
+
+    def blk(self, vol, seed, epochs, ios, threads, max_sectors, trims=0, ack="-", map_out="-", flags="--verify-start --verify-end",
+            timeout=3600):
+        dev = f"\\\\?\\GLOBALROOT\\Device\\WinLuksVolume{vol}"
+        code, out, err = self.vm.ps(f"& {GUEST_DIR}\\blktest.exe run '{dev}' {seed} {epochs} {ios} {threads} {max_sectors} {trims} "
+                                    f"{ack} {map_out} {flags}; \"RC=$LASTEXITCODE\"", timeout=timeout)
+        return out
+
+    # ---- cleanup ----
+
+    def cleanup(self):
+        problems = []
+        try:
+            self.vm.winluks("close --all --force", timeout=300)
+        except Exception as e:
+            problems.append(f"close --all failed: {e}")
+        try:
+            self.vm.detach_all()
+        except Exception as e:
+            problems.append(f"detaching failed: {e}")
+        for cd in self.cache_disks:
+            cd.stop()
+        for desc, image, off, ln, h in self.protected:
+            if region_sha256(image, off, ln) != h:
+                problems.append(f"LUKS header changed: {desc}")
+        return problems
+
+
+def host_verify_blk(c, seed, size, sector, ios, max_sectors, trims, epochs, map_text=None):
+    """Decrypts with cryptsetup and checks the payload against the replayed schedule."""
+    out = os.path.join(WORK, c.name + "_dec.img")
+    c.decrypt_to(out)
+    sch = BlkSchedule(seed, size, sector, ios, max_sectors, trims)
+    if map_text is not None:
+        gens = parse_gen_map(map_text)
+        expect(np.array_equal(gens, sch.replay(epochs)), f"{c.name}: blktest's final map differs from the host's replay")
+    problems = sch.check_after_crash(out, epochs)
+    os.unlink(out)
+    expect(not problems, f"{c.name}: decrypted payload differs from the model: {problems[:10]}")
+
+
+def host_verify_ntfs(c, expected, ignore=("tree_extra",)):
+    out = os.path.join(WORK, c.name + "_dec.img")
+    c.decrypt_to(out)
+    ok, txt = ntfs_check(out)
+    expect(ok, f"{c.name}: ntfsfix -n reports problems:\n{txt[-2000:]}")
+    got = ntfs_extract(out, os.path.join(WORK, c.name + "_x"))
+    shutil.rmtree(os.path.join(WORK, c.name + "_x"), ignore_errors=True)
+    os.unlink(out)
+    probs = compare_trees(expected, got, ignore=ignore)
+    expect(not probs, f"{c.name}: files read on the host differ: {probs[:10]}")
+
+
+def host_verify_exfat(c, expected):
+    out = os.path.join(WORK, c.name + "_dec.img")
+    c.decrypt_to(out)
+    ok, txt = exfat_check(out)
+    expect(ok, f"{c.name}: fsck.exfat -n reports problems:\n{txt[-2000:]}")
+    fs = ExFat(out)
+    try:
+        got = fs.tree_hashes()
+    finally:
+        fs.close()
+    os.unlink(out)
+    got = {k: v for k, v in got.items() if not k.startswith("System Volume Information")}
+    probs = compare_trees(expected, got)
+    expect(not probs, f"{c.name}: files read on the host differ: {probs[:10]}")
+
+
+# ---------------------------------------------------------------------------
+# T1 discovery
+# ---------------------------------------------------------------------------
+
+@test("T1", "discovery: list and dump on GPT, MBR and whole disks; open and close by every name form")
+def t1(ctx):
+    vm = ctx.vm
+    files = {"hello.txt": b"discovery\r\n", "blob.bin": gen_bytes(ctx.seed, 1, 300000)}
+    hashes = {k: hashlib.sha256(v).hexdigest() for k, v in files.items()}
+
+    c1 = ctx.ntfs_container("t1_l2argon", luks2(kdf=["--pbkdf", "argon2id", "--pbkdf-memory", "65536", "--pbkdf-force-iterations", "4",
+                                                     "--pbkdf-parallel", "2"], extra=["--label", "WLDISC2"]), 64 * MiB, files)
+    c2 = ctx.ntfs_container("t1_l1essiv", luks1("aes-cbc-essiv:sha256", 256, "sha1"), 32 * MiB, files)
+    c3 = ctx.ntfs_container("t1_l2two", luks2(key=256, sector=512), 32 * MiB, files)
+    with open(os.path.join(WORK, "t1_second.txt"), "wb") as f:
+        f.write(b"second slot")
+    run(CS + ["luksAddKey", "--key-file", "-", "--pbkdf", "pbkdf2", "--pbkdf-force-iterations", "1000", c3.path,
+              os.path.join(WORK, "t1_second.txt")], PW.encode())
+    c4 = ctx.ntfs_container("t1_l1whole", luks1("aes-xts-plain64", 512, "sha512"), 32 * MiB, files)
+    plain = os.path.join(WORK, "t1_plainntfs.img")
+    mkntfs(plain, 32 * MiB, "PLAINNTFS")
+
+    disk_a = os.path.join(WORK, "t1_gpt.img")
+    offs_a = make_gpt_disk(disk_a, [(c1.path, c1.total_size, "8300"), (plain, 32 * MiB, "0700"), (c2.path, c2.total_size, "0700")],
+                           c1.total_size + c2.total_size + 32 * MiB + 4 * MiB)
+    disk_b = os.path.join(WORK, "t1_mbr.img")
+    offs_b = make_mbr_disk(disk_b, [(c3.path, c3.total_size, 0x83)], c3.total_size + 2 * MiB)
+    ctx.protect("c1 (GPT p1)", disk_a, offs_a[0])
+    ctx.protect("c2 (GPT p3)", disk_a, offs_a[2])
+    ctx.protect("c3 (MBR p1)", disk_b, offs_b[0])
+    ctx.protect("c4 (whole disk)", c4.path, 0)
+
+    na = ctx.attach("t1a", disk_a)
+    nb = ctx.attach("t1b", disk_b)
+    nc = ctx.attach("t1c", c4.path)
+
+    rc, out = vm.winluks("list")
+    expect(rc == 0, f"list failed: {out}")
+    rows = {}
+    for line in out.splitlines():
+        m = re.match(r"^(disk\d+(?:p\d+)?)\s+[\d.]+ \S+\s+(\S+)(?:\s+(\S+))?(?:\s+(.*))?$", line.strip())
+        if m:
+            rows[m.group(1)] = (m.group(2), m.group(3) or "", m.group(4) or "")
+    log(f"list: {rows}")
+    for dev, ver, c in ((f"disk{na}p1", "LUKS2", c1), (f"disk{na}p3", "LUKS1", c2), (f"disk{nb}p1", "LUKS2", c3), (f"disk{nc}", "LUKS1", c4)):
+        expect(dev in rows, f"list doesn't show {dev}:\n{out}")
+        expect(rows[dev][0] == ver and rows[dev][1] == c.uuid, f"list: {dev} is {rows[dev]}, expected {ver} {c.uuid}")
+    expect(rows.get(f"disk{na}p2", ("?",))[0] == "-", f"list: the plain NTFS partition isn't shown as non-LUKS: {rows.get(f'disk{na}p2')}")
+    expect('label "WLDISC2"' in rows[f"disk{na}p1"][2], f"list doesn't show the LUKS2 label: {rows[f'disk{na}p1']}")
+
+    # dump against cryptsetup's own view
+    for dev, c, img, off in ((f"disk{na}p1", c1, disk_a, offs_a[0]), (f"disk{na}p3", c2, disk_a, offs_a[2]), (f"disk{nb}p1", c3, disk_b, offs_b[0])):
+        rc, out = vm.winluks(f"dump {dev}")
+        expect(rc == 0, f"dump {dev} failed: {out}")
+        cs = run(["cryptsetup", "luksDump", c.path]).stdout.decode()
+        expect(f"UUID:           {c.uuid}" in out, f"dump {dev}: wrong UUID:\n{out}")
+        cipher = re.search(r"(?:Cipher name|cipher):\s+(\S+)", cs)
+        mode = re.search(r"Cipher mode:\s+(\S+)", cs)
+        want = f"{cipher.group(1)}-{mode.group(1)}" if mode else cipher.group(1)
+        expect(f"cipher:         {want}" in out, f"dump {dev}: cipher isn't {want}:\n{out}")
+        nslots = len(re.findall(r"^\s+\d+: luks2", cs, re.M)) if not c.luks1 else len(re.findall(r"Key Slot \d+: ENABLED", cs))
+        expect(len(re.findall(r"^\s+\d+: usable", out, re.M)) == nslots, f"dump {dev}: {nslots} key slots expected:\n{out}\n{cs}")
+    rc, out = vm.winluks(f"dump disk{na}p1")
+    expect("argon2id" in out and "label:          WLDISC2" in out and "sector size:    4096" in out, f"dump details:\n{out}")
+
+    # open by every name form, check the files, close by every name form
+    letters = [ctx.letter() for _ in range(4)]
+    for dev, pw, letter in ((f"UUID={c1.uuid}", PW, letters[0]), (f"disk{na}p3", PW, letters[1]), (f"disk{nb}p1", "second slot", letters[2]),
+                            (f"\\\\.\\PhysicalDrive{nc}", PW, letters[3])):
+        vol, l, out = ctx.open(dev, pw, f"--letter {letter}")
+        expect(l == letter, f"open {dev}: drive letter {l}, asked for {letter}: {out}")
+        expect("NTFS" in out, f"open {dev}: NTFS not recognized: {out}")
+        for name, h in hashes.items():
+            expect(ctx.sha(f"{letter}:\\{name}") == h, f"{dev}: {name} reads back wrong")
+    st = ctx.status()
+    expect(st.count("active") == 4, f"status doesn't show 4 open volumes:\n{st}")
+
+    ctx.open(f"disk{na}p2", PW, "", expect_rc=3)                       # not LUKS
+    ctx.open(f"disk{na}p1", PW, "--no-letter", expect_rc=4)            # already open (exclusively)
+
+    ctx.close(f"{letters[0]}:")
+    ctx.close(f"UUID={c2.uuid}")
+    vols = re.findall(r"volume (\d+): active", ctx.status())
+    ctx.close(f"disk{nb}p1")
+    ctx.close(vols[-1])
+    expect("no containers are open" in ctx.status(), "volumes left open")
+    for l in letters:
+        code, out, _ = vm.ps(f"Test-Path {l}:\\")
+        expect("False" in out, f"drive {l}: still exists after close")
+
+
+# ---------------------------------------------------------------------------
+# T2 refusal paths, key slots, key files, detached and damaged headers
+# ---------------------------------------------------------------------------
+
+@test("T2", "passphrases, key slots, key files, unicode, unsupported and damaged headers, detached header")
+def t2(ctx):
+    vm = ctx.vm
+    files = {"check.txt": b"refusal paths\r\n"}
+    h_check = hashlib.sha256(files["check.txt"]).hexdigest()
+    payload = 16 * MiB
+    base = ctx.ntfs_container("t2_base", luks2(), payload, files)
+    kf = os.path.join(WORK, "t2_keyfile.bin")
+    with open(kf, "wb") as f:
+        f.write(gen_bytes(ctx.seed, 77, 4096))
+    slot2 = os.path.join(WORK, "t2_slot2.txt")
+    uni = "pässwörd ünïcødé 日本語 🔑"
+    with open(slot2, "wb") as f:
+        f.write(uni.encode("utf-8"))
+    run(CS + ["luksAddKey", "--key-file", "-", "--new-keyfile-offset", "100", "--new-keyfile-size", "64"] + FAST_KDF + [base.path, kf],
+        PW.encode())
+    run(CS + ["luksAddKey", "--key-file", "-"] + FAST_KDF + [base.path, slot2], PW.encode())
+    hdr_backup = os.path.join(WORK, "t2_header.img")
+    if os.path.exists(hdr_backup):
+        os.unlink(hdr_backup)
+    run(CS + ["luksHeaderBackup", base.path, "--header-backup-file", hdr_backup])
+
+    variants = {}
+
+    def variant(name, fn):
+        p = os.path.join(WORK, f"t2_{name}.luks")
+        shutil.copyfile(base.path, p)
+        fn(p)
+        variants[name] = p
+
+    variant("good", lambda p: None)
+    variant("reencrypt", lambda p: run(CS + ["reencrypt", "--init-only", "--key-slot", "0"] + FAST_KDF + ["--key-file", "-", p], PW.encode()))
+    variant("serpent", lambda p: rewrite_json(p, lambda js: js["segments"]["0"].__setitem__("encryption", "serpent-xts-plain64")))
+    variant("integrity", lambda p: rewrite_json(p, lambda js: js["segments"]["0"].__setitem__(
+        "integrity", {"type": "hmac(sha256)", "journal_encryption": "none", "journal_integrity": "none"})))
+    variant("future", lambda p: rewrite_json(p, lambda js: js["config"].__setitem__("requirements", {"mandatory": ["future-feature"]})))
+    variant("badprimary", lambda p: corrupt(p, 0, 8))
+    hdr_size = struct.unpack(">Q", open(base.path, "rb").read(16)[8:16])[0]
+    variant("badboth", lambda p: (corrupt(p, 0, 8), corrupt(p, hdr_size, 8)))
+    variant("wiped", lambda p: copy_region("/dev/zero", 0, p, 0, DATA_OFFSET))
+
+    names = list(variants)
+    disk = os.path.join(WORK, "t2_gpt.img")
+    offs = make_gpt_disk(disk, [(variants[n], base.total_size, "8300") for n in names], base.total_size * len(names) + 4 * MiB)
+    for i, n in enumerate(names):
+        ctx.protect(f"t2 {n}", disk, offs[i])
+    nd = ctx.attach("t2", disk)
+    vm.push([kf, hdr_backup])
+    part = {n: f"disk{nd}p{i + 1}" for i, n in enumerate(names)}
+    good = part["good"]
+
+    def tp(dev, pw, args, want, why):
+        rc, out = vm.winluks(f"open {dev} --test-passphrase {args}", passphrase=pw)
+        expect(rc == want, f"{why}: exit code {rc}, expected {want}:\n{out}")
+        return out
+
+    tp(good, "wrong passphrase", "", 2, "wrong passphrase")
+    tp(good, PW, "", 0, "right passphrase")
+    tp(good, uni, "", 0, "unicode passphrase (UTF-8, as cryptsetup hashes it)")
+    tp(good, uni, "--key-slot 0", 2, "unicode passphrase limited to slot 0")
+    tp(good, PW, "--key-slot 2", 2, "slot 0's passphrase limited to slot 2")
+    out = tp(good, uni, "--key-slot 2", 0, "unicode passphrase limited to its own slot")
+    expect("key slot 2" in out, f"wrong slot reported: {out}")
+    kfg = f"{GUEST_DIR}\\t2_keyfile.bin"
+    out = tp(good, None, f"--key-file {kfg} --keyfile-offset 100 --keyfile-size 64", 0, "key file with offset and size")
+    expect("key slot 1" in out, f"key file opened the wrong slot: {out}")
+    tp(good, None, f"--key-file {kfg} --keyfile-offset 99 --keyfile-size 64", 2, "key file at the wrong offset")
+    tp(good, None, f"--key-file {kfg} --keyfile-offset 100 --keyfile-size 63", 2, "key file one byte short")
+    tp(good, None, f"--key-file {kfg}", 2, "whole key file")
+
+    for n, why in (("reencrypt", "reencryption in progress"), ("serpent", "serpent cipher"), ("integrity", "dm-integrity"),
+                   ("future", "unknown mandatory requirement"), ("badboth", "both headers damaged"), ("wiped", "no header")):
+        rc, out = vm.winluks(f"open {part[n]} --no-letter", passphrase=PW)
+        expect(rc == 3, f"{why}: exit code {rc}, expected 3 (unsupported):\n{out}")
+        log(f"{why}: refused: {out.strip().splitlines()[-1] if out.strip() else ''}")
+
+    # the secondary header alone (the driver must look for it at the secondary offset)
+    letter = ctx.letter()
+    vol, l, out = ctx.open(part["badprimary"], PW, f"--letter {letter}")
+    expect(ctx.sha(f"{letter}:\\check.txt") == h_check, "opened through the secondary header, but the data is wrong")
+    ctx.close(f"{letter}:")
+
+    # detached header: the device's own header area is zeroes
+    vol, l, out = ctx.open(part["wiped"], PW, f"--header {GUEST_DIR}\\t2_header.img --letter {letter}")
+    expect(ctx.sha(f"{letter}:\\check.txt") == h_check, "opened with a detached header, but the data is wrong")
+    expect("detached-header" in ctx.status(), "status doesn't show the detached header")
+    ctx.close(f"{letter}:")
+
+    rc, out = vm.winluks("open")
+    expect(rc == 1, f"open without a device: exit code {rc}, expected 1")
+    rc, out = vm.winluks("open diskX9 --bogus")
+    expect(rc == 1, f"unknown option: exit code {rc}, expected 1")
+    rc, out = vm.winluks("open disk999", passphrase=PW)
+    expect(rc != 0, "a nonexistent disk opened")
+
+
+# ---------------------------------------------------------------------------
+# T3 raw block oracle
+# ---------------------------------------------------------------------------
+
+T3_CONFIGS = [
+    # name, luksFormat args, disk logical sector, layout, max sectors per I/O, threads
+    ("l2-xts512-4k", luks2("aes-xts-plain64", 512, 4096), 512, "whole", 512, 8),
+    ("l2-xts256-512", luks2("aes-xts-plain64", 256, 512), 512, "whole", 4096, 16),
+    # AES-192: CBC (OpenSSL, which cryptsetup uses without AF_ALG, has no XTS-AES-192; the host vectors cover it)
+    ("l2-essiv192-4k-4kn", luks2("aes-cbc-essiv:sha256", 192, 4096), 4096, "whole", 256, 8),
+    ("l2-xts512-512-on-4kn", luks2("aes-xts-plain64", 512, 512), 4096, "whole", 256, 8),
+    ("l2-essiv-4k-gpt", luks2("aes-cbc-essiv:sha256", 256, 4096), 512, "gpt", 128, 8),
+    ("l2-xtsplain-4k", luks2("aes-xts-plain", 512, 4096), 512, "whole", 128, 8),
+    ("l2-cbcplain64-2k", luks2("aes-cbc-plain64", 128, 2048), 512, "whole", 128, 8),
+    ("l1-xts512-mbr", luks1("aes-xts-plain64", 512, "sha512"), 512, "mbr", 1024, 8),
+    ("l1-essiv", luks1("aes-cbc-essiv:sha256", 256, "sha256"), 512, "whole", 128, 8),
+    ("l1-cbcplain", luks1("aes-cbc-plain", 256, "sha1"), 512, "whole", 64, 4),
+    ("l1-xtsplain-256", luks1("aes-xts-plain", 256, "sha256"), 512, "whole", 64, 4),
+]
+
+
+@test("T3", "raw block oracle: blktest on every cipher, sector size and layout; decrypted by cryptsetup and compared")
+def t3(ctx):
+    vm = ctx.vm
+    payload = 64 * MiB
+    epochs, ios = 10, 200
+    for i, (name, fmt, lsec, layout, max_sectors, threads) in enumerate(T3_CONFIGS):
+        log(f"T3 {name}")
+        seed = ctx.seed * 100 + i
+        c = ctx.pattern_container("t3_" + name.replace("-", "_"), fmt, payload, seed)
+        if layout == "gpt":
+            img = os.path.join(WORK, "t3_disk.img")
+            base = make_gpt_disk(img, [(c.path, c.total_size, "8300")], c.total_size + 4 * MiB)[0]
+        elif layout == "mbr":
+            img = os.path.join(WORK, "t3_disk.img")
+            base = make_mbr_disk(img, [(c.path, c.total_size, 0x83)], c.total_size + 2 * MiB)[0]
+        else:
+            img, base = c.path, 0
+        hh = region_sha256(img, base, DATA_OFFSET)
+        ident = f"t3{i}"
+        n = ctx.attach(ident, img, sector=lsec)
+        dev = f"disk{n}p1" if layout != "whole" else f"disk{n}"
+        vol, _, out = ctx.open(dev, PW, "--no-letter")
+        sector = max(c.sector, lsec)
+        st = ctx.status()
+        expect(f"{sector}-byte sectors" in st, f"{name}: volume should have {sector}-byte sectors:\n{st}")
+        out = ctx.blk(vol, seed, epochs, ios, threads, max_sectors, map_out=f"{GUEST_DIR}\\t3_map.txt")
+        expect("BLKTEST_OK" in out and "VERIFY start: ok" in out and "VERIFY end: ok" in out, f"{name}: blktest failed:\n{out[-3000:]}")
+        dev_path = f"\\\\?\\GLOBALROOT\\Device\\WinLuksVolume{vol}"
+        code, eout, _ = vm.ps(f"& {GUEST_DIR}\\blktest.exe edge '{dev_path}'")
+        expect("BLKTEST_OK" in eout, f"{name}: bounds/alignment checks failed:\n{eout}")
+        map_text = ctx.guest_text(f"{GUEST_DIR}\\t3_map.txt")
+        ctx.close(str(vol))
+        vm.detach(ident)
+        expect(region_sha256(img, base, DATA_OFFSET) == hh, f"{name}: the LUKS header changed")
+        if base:
+            copy_region(img, base, c.path, 0, c.total_size)
+        # edge wrote and restored the last sector: content is unchanged
+        host_verify_blk(c, seed, payload, sector, ios, max_sectors, 0, epochs, map_text)
+        os.unlink(c.path)
+        if img != c.path:
+            os.unlink(img)
+
+
+# ---------------------------------------------------------------------------
+# T4/T5 interop with Linux tools (NTFS and exFAT, Linux- and Windows-made)
+# ---------------------------------------------------------------------------
+
+@test("T5", "interop: Linux-made NTFS/exFAT read in Windows; Windows writes NTFS and exFAT; chkdsk; checked by ntfs-3g, 7-Zip, fsck.exfat")
+def t5(ctx):
+    vm = ctx.vm
+    tree = make_tree(os.path.join(WORK, "tree"), ctx.seed)
+    vm.push_tree(os.path.join(WORK, "tree"), TREE_GUEST)
+    expected_tree = {"tree/" + k: v for k, v in tree.items()}
+
+    # A: NTFS made by mkntfs, files put in by ntfscp (T4: Linux -> Windows)
+    lin_files = {f"lin_{i:02d}_{s}.bin": gen_bytes(ctx.seed, 9000 + i, s) for i, s in enumerate([0, 1, 4095, 4096, 65537, 1048576, 5 * MiB + 3])}
+    lin_files["\u00fcnic\u00f6de_\u65e5\u672c.txt"] = "Linux \u2192 Windows\r\n".encode()
+    lin_hashes = {k: hashlib.sha256(v).hexdigest() for k, v in lin_files.items()}
+    cases = [
+        ("a", "ntfs-linux", luks2(), 512, 192 * MiB, "linux-ntfs"),
+        ("b", "exfat-win", luks1("aes-cbc-essiv:sha256", 256), 512, 160 * MiB, "win-exfat"),
+        ("c", "ntfs-win-4kn", luks2("aes-xts-plain64", 512, 4096), 4096, 160 * MiB, "win-ntfs"),
+        ("d", "exfat-linux", luks2("aes-xts-plain64", 256, 4096), 512, 160 * MiB, "linux-exfat"),
+    ]
+    for ident, name, fmt, lsec, payload, kind in cases:
+        log(f"T5 {name}")
+        cname = "t5_" + name.replace("-", "_")
+        if kind == "linux-ntfs":
+            c = ctx.ntfs_container(cname, fmt, payload, lin_files)
+        elif kind == "linux-exfat":
+            plain = os.path.join(WORK, cname + "_plain.img")
+            mkexfat(plain, payload, "WLEXFAT", sector=4096)
+            c = ctx.container(cname, fmt, payload, plain)
+            os.unlink(plain)
+        else:
+            c = ctx.container(cname, fmt, payload)
+        ctx.protect(name, c.path)
+        n = ctx.attach("t5" + ident, c.path, sector=lsec)
+        letter = ctx.letter()
+        vol, l, out = ctx.open(f"disk{n}", PW, f"--letter {letter}")
+        if kind == "win-exfat" or kind == "win-ntfs":
+            fs = "exFAT" if "exfat" in kind else "NTFS"
+            code, fout, ferr = vm.ps(f"format {letter}: /FS:{fs} /Q /Y /V:WL{ident.upper()} 2>&1 | Out-String; \"RC=$LASTEXITCODE\"", timeout=900)
+            expect("RC=0" in fout, f"{name}: format failed:\n{fout}\n{ferr}")
+        else:
+            expect(("NTFS" if "ntfs" in kind else "exFAT") in out, f"{name}: file system not recognized: {out}")
+        if kind == "linux-ntfs":
+            for k, h in lin_hashes.items():
+                expect(ctx.sha(f"{letter}:\\{k}") == h, f"{name}: {k} (written by ntfs-3g) reads back wrong in Windows")
+        ctx.copy_tree(letter)
+        got = vm.guest_tree_hashes(f"{letter}:\\tree")
+        probs = compare_trees(tree, got)
+        expect(not probs, f"{name}: tree differs in the guest: {probs[:10]}")
+        ctx.expect_chkdsk(letter)
+        ctx.close(f"{letter}:")
+        vm.detach("t5" + ident)
+        exp = dict(expected_tree)
+        if kind == "linux-ntfs":
+            exp.update(lin_hashes)
+        if "ntfs" in kind:
+            host_verify_ntfs(c, exp)
+        else:
+            host_verify_exfat(c, exp)
+        os.unlink(c.path)
+
+
+# ---------------------------------------------------------------------------
+# T6 fsx
+# ---------------------------------------------------------------------------
+
+@test("T6", "fsx on NTFS and exFAT: buffered, unbuffered, write-through, mapped I/O, truncation, sparse ranges; compared after a remount")
+def t6(ctx):
+    vm = ctx.vm
+    for ident, fmt, fs, ops in (("n", luks2(), "NTFS", 30000), ("x", luks1("aes-xts-plain64", 256), "exFAT", 20000)):
+        cname = f"t6_{fs.lower()}"
+        c = ctx.container(cname, fmt, 256 * MiB)
+        ctx.protect(cname, c.path)
+        n = ctx.attach("t6" + ident, c.path)
+        letter = ctx.letter()
+        ctx.open(f"disk{n}", PW, f"--letter {letter}")
+        code, fout, _ = vm.ps(f"format {letter}: /FS:{fs} /Q /Y 2>&1 | Out-String; \"RC=$LASTEXITCODE\"", timeout=900)
+        expect("RC=0" in fout, f"format {fs} failed:\n{fout}")
+        model = f"{GUEST_DIR}\\t6_model_{ident}.bin"
+        code, out, _ = vm.ps(f"& {GUEST_DIR}\\fsx.exe fsx {letter}:\\fsx.bin {ctx.seed + ord(ident)} {ops} 16777216 {model}; \"RC=$LASTEXITCODE\"",
+                             timeout=3600)
+        expect("RC=0" in out, f"fsx on {fs} failed:\n{out[-3000:]}")
+        ctx.close(f"{letter}:")
+        ctx.open(f"disk{n}", PW, f"--letter {letter}")
+        expect(ctx.sha(f"{letter}:\\fsx.bin") == ctx.sha(model), f"{fs}: the file differs from fsx's model after a remount")
+        ctx.expect_chkdsk(letter)
+        ctx.close(f"{letter}:")
+        vm.detach("t6" + ident)
+        model_hash = ctx.sha(model)
+        out = os.path.join(WORK, cname + "_dec.img")
+        c.decrypt_to(out)
+        if fs == "NTFS":
+            got = ntfs_extract(out, os.path.join(WORK, cname + "_x"))
+            shutil.rmtree(os.path.join(WORK, cname + "_x"), ignore_errors=True)
+        else:
+            e = ExFat(out)
+            got = e.tree_hashes()
+            e.close()
+        os.unlink(out)
+        expect(got.get("fsx.bin") == model_hash, f"{fs}: fsx.bin decrypted on the host differs from the model")
+        os.unlink(c.path)
+
+
+# ---------------------------------------------------------------------------
+# T7 parallel stress
+# ---------------------------------------------------------------------------
+
+@test("T7", "parallel stress: 3 raw volumes and 1 NTFS volume at once, with a memory hog")
+def t7(ctx):
+    vm = ctx.vm
+    payload = 96 * MiB
+    cfgs = [("a", luks2(), 512), ("b", luks1("aes-cbc-essiv:sha256", 256), 512), ("c", luks2("aes-xts-plain", 256, 4096), 4096)]
+    blks = []
+    for i, (ident, fmt, lsec) in enumerate(cfgs):
+        seed = ctx.seed * 1000 + i
+        c = ctx.pattern_container(f"t7_{ident}", fmt, payload, seed)
+        ctx.protect(f"t7 {ident}", c.path)
+        n = ctx.attach("t7" + ident, c.path, sector=lsec)
+        vol, _, _ = ctx.open(f"disk{n}", PW, "--no-letter")
+        blks.append((ident, c, seed, vol, max(c.sector, lsec)))
+    cn = ctx.container("t7_ntfs", luks2(), 256 * MiB)
+    ctx.protect("t7 ntfs", cn.path)
+    n = ctx.attach("t7n", cn.path)
+    letter = ctx.letter()
+    ctx.open(f"disk{n}", PW, f"--letter {letter}")
+    vm.ps(f"format {letter}: /FS:NTFS /Q /Y", timeout=900)
+
+    pids = []
+    for ident, c, seed, vol, sector in blks:
+        dev = f"\\\\?\\GLOBALROOT\\Device\\WinLuksVolume{vol}"
+        pids.append(ctx.spawn_tool(f"{GUEST_DIR}\\blktest.exe run {dev} {seed} 15 250 8 256 0 - {GUEST_DIR}\\t7_map_{ident}.txt --verify-end",
+                                   f"{GUEST_DIR}\\t7_out_{ident}.txt"))
+    pids.append(ctx.spawn_tool(f"{GUEST_DIR}\\fsx.exe fsx {letter}:\\fsx.bin {ctx.seed} 15000 33554432 {GUEST_DIR}\\t7_model.bin",
+                               f"{GUEST_DIR}\\t7_out_fsx.txt"))
+    hog = ctx.spawn_tool(f"{GUEST_DIR}\\fsx.exe hog 3000 900", f"{GUEST_DIR}\\t7_out_hog.txt")
+    ctx.wait_pids(pids, 3600)
+    vm.kill(hog)
+    for ident, c, seed, vol, sector in blks:
+        out = ctx.guest_text(f"{GUEST_DIR}\\t7_out_{ident}.txt")
+        expect("BLKTEST_OK" in out and "VERIFY end: ok" in out, f"t7 {ident}: blktest failed:\n{out[-2000:]}")
+    out = ctx.guest_text(f"{GUEST_DIR}\\t7_out_fsx.txt")
+    expect("bad" not in out.lower() and ctx.sha(f"{letter}:\\fsx.bin") == ctx.sha(f"{GUEST_DIR}\\t7_model.bin"),
+           f"t7: fsx failed:\n{out[-2000:]}")
+    ctx.expect_chkdsk(letter)
+    maps = {ident: ctx.guest_text(f"{GUEST_DIR}\\t7_map_{ident}.txt") for ident, *_ in blks}
+    vm.winluks("close --all", timeout=300)
+    expect("no containers are open" in ctx.status(), "t7: volumes left open")
+    vm.detach_all()
+    for ident, c, seed, vol, sector in blks:
+        host_verify_blk(c, seed, payload, sector, 250, 256, 0, 15, maps[ident])
+
+
+# ---------------------------------------------------------------------------
+# T8 lifecycle
+# ---------------------------------------------------------------------------
+
+@test("T8", "close semantics: busy refusal, forced close under handles and writes, reopen, repeated cycles")
+def t8(ctx):
+    vm = ctx.vm
+    files = {"keep.bin": gen_bytes(ctx.seed, 5, 2 * MiB + 17)}
+    hkeep = hashlib.sha256(files["keep.bin"]).hexdigest()
+    c = ctx.ntfs_container("t8", luks2(), 256 * MiB, files)
+    ctx.protect("t8", c.path)
+    n = ctx.attach("t8", c.path)
+    letter = ctx.letter()
+    dev = f"disk{n}"
+
+    ctx.open(dev, PW, f"--letter {letter}")
+    holder = vm.hold_open(f"{letter}:\\held.txt")
+    out = ctx.close(f"{letter}:", expect_rc=4)
+    expect("in use" in out, f"busy close message: {out}")
+    expect("active" in ctx.status(), "volume closed although busy")
+    expect(ctx.sha(f"{letter}:\\keep.bin") == hkeep, "file unreadable after a refused close")
+
+    # a writer that keeps writing through an open handle
+    writer = vm.spawn("powershell -NoProfile -Command \"$b = New-Object byte[] 65536; "
+                      f"$f = [IO.File]::Open('{letter}:\\writer.bin','OpenOrCreate','ReadWrite','ReadWrite'); "
+                      "while ($true) { try { $f.Write($b, 0, $b.Length); $f.Flush($true); "
+                      f"Add-Content {GUEST_DIR}\\t8_writer.log ok }} catch {{ Add-Content {GUEST_DIR}\\t8_writer.log ('ERR ' + $_.Exception.Message); break }}; "
+                      "Start-Sleep -Milliseconds 50 }\"")
+    time.sleep(5)
+    ctx.close(f"{letter}:", force=True)
+    time.sleep(5)
+    wlog = ctx.guest_text(f"{GUEST_DIR}\\t8_writer.log")
+    expect("ok" in wlog and "ERR" in wlog, f"the writer should have succeeded, then failed after the forced close:\n{wlog[-500:]}")
+    expect(vm.alive(holder), "the process holding a file died (it should just have a dead handle)")
+    vm.kill(holder)
+    vm.kill(writer)
+
+    ctx.open(dev, PW, f"--letter {letter}")
+    ctx.expect_chkdsk(letter)
+    expect(ctx.sha(f"{letter}:\\keep.bin") == hkeep, "file damaged by the forced close")
+    ctx.close(f"{letter}:")
+
+    # repeated open/write/close cycles
+    for i in range(12):
+        ctx.open(dev, PW, f"--letter {letter}")
+        code, out, err = vm.ps(f"Set-Content -LiteralPath {letter}:\\cycle_{i}.txt -Value 'cycle {i}' -NoNewline", timeout=120)
+        expect(code == 0, f"cycle {i}: write failed: {err}")
+        ctx.close(f"{letter}:")
+    ctx.open(dev, PW, f"--letter {letter}")
+    for i in range(12):
+        expect(ctx.guest_text(f"{letter}:\\cycle_{i}.txt").strip() == f"cycle {i}", f"cycle {i}: content lost")
+    ctx.close(f"{letter}:")
+
+    # forced close racing a burst of file creation
+    for r in range(4):
+        ctx.open(dev, PW, f"--letter {letter}")
+        burst = ctx.spawn_tool(f"{GUEST_DIR}\\fsx.exe fill {letter}:\\fill{r} {ctx.seed + r}", f"{GUEST_DIR}\\t8_fill.txt")
+        time.sleep(3 + r)
+        ctx.close(f"{letter}:", force=True)
+        time.sleep(3)
+        vm.kill(burst)
+        ctx.open(dev, PW, f"--letter {letter}")
+        ok, out = ctx.chkdsk(letter)
+        expect(ok, f"forced close during writes (round {r}) left NTFS inconsistent:\n{out[-2000:]}")
+        expect(ctx.sha(f"{letter}:\\keep.bin") == hkeep, "untouched file damaged by a forced close during writes")
+        ctx.close(f"{letter}:", force=True)
+
+
+# ---------------------------------------------------------------------------
+# T9 flush propagation
+# ---------------------------------------------------------------------------
+
+@test("T9", "flush propagation: FlushFileBuffers on the volume and on files reaches the disk; nothing is left unflushed after close")
+def t9(ctx):
+    vm = ctx.vm
+    c = ctx.container("t9", luks2(), 128 * MiB)
+    ctx.protect("t9", c.path)
+    cd = ctx.cache_disk("t9", c.path)
+    n = ctx.attach("t9", c.path, nbd=cd)
+    letter = ctx.letter()
+    vol, _, _ = ctx.open(f"disk{n}", PW, f"--letter {letter}")
+    vm.ps(f"format {letter}: /FS:NTFS /Q /Y", timeout=900)
+    time.sleep(3)
+
+    s0 = cd.stats()
+    code, out, err = vm.ps(f"$f = [IO.File]::Open('{letter}:\\flushme.bin','Create','ReadWrite','None'); $b = New-Object byte[] 1048576; "
+                           "$f.Write($b, 0, $b.Length); $f.Flush($true); $f.Close()")
+    s1 = cd.stats()
+    expect(s1["flushes"] > s0["flushes"], f"FlushFileBuffers on a file didn't reach the disk: {s0} -> {s1}")
+    log(f"file flush: flushes {s0['flushes']} -> {s1['flushes']}, pending atoms {s1['pending_atoms']}")
+
+    ctx.close(f"{letter}:")
+    s2 = cd.stats()
+    expect(s2["pending_atoms"] == 0, f"writes still unflushed on the disk after close: {s2}")
+    expect(s2["flushes"] > s1["flushes"], f"close didn't flush the disk: {s1} -> {s2}")
+
+    # raw: one flush per blktest epoch
+    vol, _, _ = ctx.open(f"disk{n}", PW, "--no-letter")
+    s3 = cd.stats()
+    out = ctx.blk(vol, ctx.seed, 5, 100, 4, 64, flags="")
+    expect("BLKTEST_OK" in out, f"blktest failed:\n{out[-2000:]}")
+    s4 = cd.stats()
+    expect(s4["flushes"] - s3["flushes"] >= 5, f"5 volume flushes didn't reach the disk: {s3['flushes']} -> {s4['flushes']}")
+    expect(s4["fua_writes"] == 0, f"writes went to the disk as FUA (the cache isn't really on): {s4}")
+    ctx.close(str(vol))
+    expect(cd.stats()["pending_atoms"] == 0, "unflushed writes after close")
+
+
+# ---------------------------------------------------------------------------
+# T10 power cuts
+# ---------------------------------------------------------------------------
+
+@test("T10", "power cut with a volatile disk cache: raw volumes keep every acknowledged epoch; NTFS keeps every acknowledged file operation",
+      reboots=True, verifier=False)
+def t10(ctx):
+    vm = ctx.vm
+    payload = 128 * MiB
+    for rnd, delay in enumerate((20, 45)):
+        seed = ctx.seed * 10 + rnd
+        c = ctx.pattern_container(f"t10_raw{rnd}", luks2(), payload, seed)
+        ctx.protect(f"t10 raw {rnd}", c.path)
+        cd = ctx.cache_disk(f"t10r{rnd}", c.path)
+        n = ctx.attach(f"t10r{rnd}", c.path, nbd=cd)
+        vol, _, _ = ctx.open(f"disk{n}", PW, "--no-letter")
+        ack = f"{GUEST_DIR}\\t10_ack.txt"
+        vm.ps(f"Remove-Item {ack} -ErrorAction SilentlyContinue")
+        dev = f"\\\\?\\GLOBALROOT\\Device\\WinLuksVolume{vol}"
+        ctx.spawn_tool(f"{GUEST_DIR}\\blktest.exe run {dev} {seed} 100000 300 8 64 0 {ack} -", f"{GUEST_DIR}\\t10_out.txt")
+        time.sleep(delay)
+        res = vm.power_cut([cd], seed=seed)
+        log(f"power cut {rnd}: {res}")
+        acked, _ = ctx.ack_count(ack)
+        expect(acked > 0, "no epoch was acknowledged before the power cut")
+        vm.detach(f"t10r{rnd}")
+        cd.stop()
+        out = os.path.join(WORK, c.name + "_dec.img")
+        c.decrypt_to(out)
+        sch = BlkSchedule(seed, payload, 4096, 300, 64, 0)
+        problems = sch.check_after_crash(out, acked)
+        expect(not problems, f"power cut {rnd}: acknowledged data lost or damaged (acked {acked}): {problems[:10]}")
+        if res[0]["dropped"]:
+            # control: the check must notice the writes the cut dropped from the next epoch
+            control = sch.check_after_crash(out, acked + 1)
+            expect(control, "control failed: claiming one more acknowledged epoch wasn't detected (the check is blind)")
+        os.unlink(out)
+        log(f"power cut {rnd}: {acked} acknowledged epochs intact")
+
+    # NTFS: fsx journal with acknowledgements on C:
+    c = ctx.container("t10_ntfs", luks2(), 256 * MiB)
+    ctx.protect("t10 ntfs", c.path)
+    cd = ctx.cache_disk("t10n", c.path)
+    n = ctx.attach("t10n", c.path, nbd=cd)
+    letter = ctx.letter()
+    ctx.open(f"disk{n}", PW, f"--letter {letter}")
+    vm.ps(f"format {letter}: /FS:NTFS /Q /Y", timeout=900)
+    jack = f"{GUEST_DIR}\\t10_jack.txt"
+    vm.ps(f"Remove-Item {jack} -ErrorAction SilentlyContinue; New-Item -ItemType Directory {letter}:\\j | Out-Null")
+    jseed = ctx.seed + 4242
+    ctx.spawn_tool(f"{GUEST_DIR}\\fsx.exe journal {letter}:\\j {jack} {jseed} 3600", f"{GUEST_DIR}\\t10_jout.txt")
+    time.sleep(40)
+    res = vm.power_cut([cd], seed=jseed)
+    log(f"NTFS power cut: {res}")
+    n = vm.wait_disk("WLT10N")
+    ack_text = ctx.guest_text(jack)
+    ctx.open(f"disk{n}", PW, f"--letter {letter}")
+    got = vm.guest_tree_hashes(f"{letter}:\\j")
+    problems, nacked = journal_check(jseed, ack_text.replace("\r\n", "\n").replace("\n", "\r\n"), got)
+    expect(nacked > 0, "no journal operation was acknowledged")
+    expect(not problems, f"NTFS lost acknowledged operations ({nacked} acknowledged): {problems[:10]}")
+    ctx.expect_chkdsk(letter)
+    ctx.close(f"{letter}:")
+    vm.detach("t10n")
+    cd.stop()
+    out = os.path.join(WORK, "t10_ntfs_dec.img")
+    c.decrypt_to(out)
+    ok, txt = ntfs_check(out)
+    os.unlink(out)
+    expect(ok, f"ntfsfix -n after the NTFS power cut:\n{txt[-2000:]}")
+    log(f"NTFS power cut: {nacked} acknowledged operations intact")
+
+
+# ---------------------------------------------------------------------------
+# T11 removal
+# ---------------------------------------------------------------------------
+
+@test("T11", "USB removal: safe removal vetoed while busy, allowed when idle; surprise removal under load; re-plug and reopen")
+def t11(ctx):
+    vm = ctx.vm
+    files = {"a.bin": gen_bytes(ctx.seed, 11, 777777)}
+    ha = hashlib.sha256(files["a.bin"]).hexdigest()
+    c = ctx.ntfs_container("t11", luks2(), 128 * MiB, files)
+    ctx.protect("t11", c.path)
+    n = ctx.attach("t11", c.path, removable=True)
+    letter = ctx.letter()
+    ctx.open(f"disk{n}", PW, f"--letter {letter}")
+    holder = vm.hold_open(f"{letter}:\\held.txt")
+    code, out, _ = vm.ps(f"& {GUEST_DIR}\\ejector.exe WLT11")
+    expect("EJECT_VETOED" in out, f"safe removal wasn't vetoed with an open file:\n{out}")
+    expect("active" in ctx.status(), "the volume went away although removal was vetoed")
+    expect(ctx.sha(f"{letter}:\\a.bin") == ha, "volume unusable after a vetoed removal")
+    vm.kill(holder)
+    time.sleep(3)
+    code, out, _ = vm.ps(f"& {GUEST_DIR}\\ejector.exe WLT11")
+    expect("EJECT_OK" in out, f"safe removal of an idle volume failed:\n{out}")
+    time.sleep(3)
+    expect("no containers are open" in ctx.status(), "the volume survived the safe removal")
+    vm.detach("t11")
+    out_img = os.path.join(WORK, "t11_dec.img")
+    c.decrypt_to(out_img)
+    ok, txt = ntfs_check(out_img)
+    os.unlink(out_img)
+    expect(ok, f"NTFS not clean after a safe removal:\n{txt[-1500:]}")
+
+    # surprise removal under raw write load
+    payload = 128 * MiB
+    seed = ctx.seed + 111
+    cb = ctx.pattern_container("t11_raw", luks2(), payload, seed)
+    ctx.protect("t11 raw", cb.path)
+    n = ctx.attach("t11r", cb.path)
+    vol, _, _ = ctx.open(f"disk{n}", PW, "--no-letter")
+    ack = f"{GUEST_DIR}\\t11_ack.txt"
+    vm.ps(f"Remove-Item {ack} -ErrorAction SilentlyContinue")
+    dev = f"\\\\?\\GLOBALROOT\\Device\\WinLuksVolume{vol}"
+    pid = ctx.spawn_tool(f"{GUEST_DIR}\\blktest.exe run {dev} {seed} 100000 300 8 64 0 {ack} -", f"{GUEST_DIR}\\t11_out.txt")
+    time.sleep(20)
+    vm.detach("t11r")
+    time.sleep(10)
+    expect(not vm.alive(pid), "blktest still running after the disk vanished")
+    expect("no containers are open" in ctx.status(), "volume not torn down after surprise removal")
+    acked, _ = ctx.ack_count(ack)
+    out_img = os.path.join(WORK, "t11_raw_dec.img")
+    cb.decrypt_to(out_img)
+    problems = BlkSchedule(seed, payload, 4096, 300, 64, 0).check_after_crash(out_img, acked)
+    os.unlink(out_img)
+    expect(not problems, f"acknowledged data damaged by the surprise removal (acked {acked}): {problems[:10]}")
+
+    # surprise removal of a mounted NTFS volume with an open file, then re-plug
+    n = ctx.attach("t11", c.path, removable=True)
+    ctx.open(f"disk{n}", PW, f"--letter {letter}")
+    holder = vm.hold_open(f"{letter}:\\held2.txt")
+    vm.detach("t11")
+    time.sleep(10)
+    expect("no containers are open" in ctx.status(), "mounted volume not torn down after surprise removal")
+    vm.kill(holder)
+    n = ctx.attach("t11", c.path, removable=True)
+    ctx.open(f"disk{n}", PW, f"--letter {letter}")
+    expect(ctx.sha(f"{letter}:\\a.bin") == ha, "data damaged after surprise removal and re-plug")
+    ctx.close(f"{letter}:")
+
+
+# ---------------------------------------------------------------------------
+# T12 reboot with open volumes
+# ---------------------------------------------------------------------------
+
+@test("T12", "reboot with open volumes: no hang, everything written is there, file systems are clean", reboots=True, verifier=False)
+def t12(ctx):
+    vm = ctx.vm
+    tree = make_tree(os.path.join(WORK, "tree"), ctx.seed)
+    vm.push_tree(os.path.join(WORK, "tree"), TREE_GUEST)
+    cn = ctx.container("t12_ntfs", luks2(), 160 * MiB)
+    cx = ctx.container("t12_exfat", luks1("aes-xts-plain64", 512), 160 * MiB)
+    ctx.protect("t12 ntfs", cn.path)
+    ctx.protect("t12 exfat", cx.path)
+    nn = ctx.attach("t12n", cn.path)
+    nx = ctx.attach("t12x", cx.path)
+    ln, lx = ctx.letter(), ctx.letter()
+    ctx.open(f"disk{nn}", PW, f"--letter {ln}")
+    ctx.open(f"disk{nx}", PW, f"--letter {lx}")
+    vm.ps(f"format {ln}: /FS:NTFS /Q /Y; format {lx}: /FS:exFAT /Q /Y", timeout=900)
+    ctx.copy_tree(ln)
+    ctx.copy_tree(lx)
+    t0 = time.time()
+    vm.reboot(timeout=900)
+    log(f"reboot with 2 open volumes took {time.time() - t0:.0f} s")
+    nn, nx = vm.wait_disk("WLT12N"), vm.wait_disk("WLT12X")
+    ctx.open(f"disk{nn}", PW, f"--letter {ln}")
+    ctx.open(f"disk{nx}", PW, f"--letter {lx}")
+    for l in (ln, lx):
+        code, out, _ = vm.ps(f"fsutil dirty query {l}:")
+        expect("NOT Dirty" in out, f"{l}: is dirty after an orderly reboot: {out}")
+        expect(not compare_trees(tree, vm.guest_tree_hashes(f"{l}:\\tree")), f"{l}: files differ after the reboot")
+        ctx.expect_chkdsk(l)
+    vm.winluks("close --all", timeout=300)
+    vm.detach_all()
+    host_verify_ntfs(cn, {"tree/" + k: v for k, v in tree.items()})
+    host_verify_exfat(cx, {"tree/" + k: v for k, v in tree.items()})
+
+
+# ---------------------------------------------------------------------------
+# T13 security
+# ---------------------------------------------------------------------------
+
+@test("T13", "security: standard users can't control the driver or read the raw volume but can use files per ACL; ciphertext is exclusive")
+def t13(ctx):
+    vm = ctx.vm
+    user, upw = "wltest", "WlTest-12345!"
+    vm.ps(f"net user {user} '{upw}' /add /y 2>&1 | Out-Null; net localgroup 'Remote Management Users' {user} /add 2>&1 | Out-Null", timeout=120)
+    c = ctx.container("t13", luks2(), 128 * MiB)
+    ctx.protect("t13", c.path)
+    n = ctx.attach("t13", c.path)
+    letter = ctx.letter()
+    ctx.open(f"disk{n}", PW, f"--letter {letter}")
+    vm.ps(f"format {letter}: /FS:NTFS /Q /Y; New-Item -ItemType Directory {letter}:\\shared, {letter}:\\private | Out-Null; "
+          f"icacls {letter}:\\shared /grant 'Users:(OI)(CI)M' | Out-Null; "
+          f"icacls {letter}:\\private /inheritance:r /grant 'Administrators:(OI)(CI)F' 'SYSTEM:(OI)(CI)F' | Out-Null; "
+          f"Set-Content {letter}:\\private\\secret.txt 'secret'", timeout=900)
+
+    uvm = VM(user=user, password=upw)
+    code, out, err = uvm.ps("whoami; ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent())"
+                            ".IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)", timeout=120)
+    expect(user in out and "False" in out, f"couldn't run as a standard user: {out} {err}")
+
+    def try_open(path, access):
+        code, out, err = uvm.ps(f"try {{ $f = [IO.File]::Open('{path}', 'Open', '{access}', 'ReadWrite'); $b = New-Object byte[] 4096; "
+                                f"[void]$f.Read($b, 0, 4096); $f.Close(); 'OPENED' }} catch {{ 'DENIED ' + $_.Exception.Message }}", timeout=120)
+        return out
+
+    out = try_open("\\\\.\\WinLuks", "Read")
+    expect("DENIED" in out, f"a standard user opened the control device: {out}")
+    rc, out = uvm.winluks("version")
+    expect(rc != 0, f"a standard user could talk to the driver: {out}")
+    rc, out = uvm.winluks("close --all --force")
+    expect(rc != 0 and "active" in ctx.status(), f"a standard user could close volumes: {out}")
+    out = try_open(f"\\\\.\\{letter}:", "Read")
+    expect("DENIED" in out, f"a standard user read the decrypted volume raw: {out}")
+    code, out, err = uvm.ps(f"Set-Content {letter}:\\shared\\mine.txt 'user file'; Get-Content {letter}:\\shared\\mine.txt", timeout=120)
+    expect("user file" in out, f"a standard user can't use a directory they're allowed into: {out} {err}")
+    code, out, err = uvm.ps(f"Get-Content {letter}:\\private\\secret.txt -ErrorAction SilentlyContinue; 'DONE'", timeout=120)
+    expect("secret" not in out, "a standard user read a file the ACL denies")
+    code, out, err = uvm.ps(f"Get-ChildItem {letter}:\\ | Select-Object -ExpandProperty Name", timeout=120)
+    expect("shared" in out, f"a standard user can't list the volume root: {out} {err}")
+
+    # the ciphertext device is exclusive while open, even for administrators
+    code, out, err = vm.ps(f"try {{ $f = [IO.File]::Open('\\\\.\\PhysicalDrive{n}', 'Open', 'ReadWrite', 'ReadWrite'); $f.Close(); 'OPENED' }} "
+                           "catch { 'DENIED ' + $_.Exception.Message }", timeout=120)
+    expect("DENIED" in out, f"an administrator opened the ciphertext disk for writing while it was unlocked: {out}")
+    ctx.close(f"{letter}:")
+    vm.ps(f"net user {user} /delete", timeout=60)
+
+
+# ---------------------------------------------------------------------------
+# T14 read-only and TRIM
+# ---------------------------------------------------------------------------
+
+@test("T14", "read-only (flag and write-protected media); TRIM off by default, translated correctly when allowed")
+def t14(ctx):
+    vm = ctx.vm
+    files = {"ro.txt": b"read only\r\n", "big.bin": gen_bytes(ctx.seed, 14, 3 * MiB)}
+    c = ctx.ntfs_container("t14", luks2(), 256 * MiB, files)
+    ctx.protect("t14", c.path)
+    whole = sha256_file(c.path)
+    letter = ctx.letter()
+
+    n = ctx.attach("t14", c.path)
+    ctx.open(f"disk{n}", PW, f"--letter {letter} --readonly")
+    expect("read-only" in ctx.status(), "status doesn't show read-only")
+    code, out, err = vm.ps(f"Set-Content {letter}:\\new.txt 'x' -ErrorAction SilentlyContinue; Test-Path {letter}:\\new.txt", timeout=120)
+    expect("False" in out, "wrote to a read-only volume")
+    expect(ctx.sha(f"{letter}:\\ro.txt") == hashlib.sha256(files["ro.txt"]).hexdigest(), "read-only volume reads wrong")
+    ctx.close(f"{letter}:")
+    vm.detach("t14")
+    expect(sha256_file(c.path) == whole, "the container changed although it was opened read-only")
+
+    n = ctx.attach("t14", c.path, readonly=True)
+    ctx.open(f"disk{n}", PW, f"--letter {letter}")
+    expect("read-only" in ctx.status(), "write-protected media wasn't opened read-only")
+    expect(ctx.sha(f"{letter}:\\big.bin") == hashlib.sha256(files["big.bin"]).hexdigest(), "write-protected volume reads wrong")
+    ctx.close(f"{letter}:")
+    vm.detach("t14")
+    expect(sha256_file(c.path) == whole, "write-protected container changed")
+
+    def zero_blocks(img):
+        z = 0
+        with open(img, "rb") as f:
+            f.seek(DATA_OFFSET)
+            while True:
+                b = f.read(4 * MiB)
+                if not b:
+                    break
+                a = np.frombuffer(b, dtype=np.uint8).reshape(-1, 4096)
+                z += int((~a.any(axis=1)).sum())
+        return z
+
+    # TRIM: not passed through unless allowed
+    for allow in (False, True):
+        n = ctx.attach("t14", c.path)
+        ctx.open(f"disk{n}", PW, f"--letter {letter}" + (" --allow-discards" if allow else ""))
+        expect(("discards" in ctx.status()) == allow, f"status: discards should be {'on' if allow else 'off'}")
+        u0 = vm.blockstats("t14")["unmap_operations"]
+        vm.ps(f"$b = New-Object byte[] 1048576; (New-Object Random 5).NextBytes($b); $f = [IO.File]::Create('{letter}:\\trimme.bin'); "
+              f"for ($i = 0; $i -lt 64; $i++) {{ $f.Write($b, 0, $b.Length) }}; $f.Close()", timeout=600)
+        z_before = None
+        vm.ps(f"Remove-Item {letter}:\\trimme.bin; Optimize-Volume -DriveLetter {letter} -ReTrim -ErrorAction SilentlyContinue", timeout=900)
+        time.sleep(3)
+        u1 = vm.blockstats("t14")["unmap_operations"]
+        ctx.expect_chkdsk(letter)
+        expect(ctx.sha(f"{letter}:\\big.bin") == hashlib.sha256(files["big.bin"]).hexdigest(), "data damaged by TRIM")
+        ctx.close(f"{letter}:")
+        vm.detach("t14")
+        log(f"TRIM allowed={allow}: unmap operations {u0} -> {u1}")
+        if allow:
+            expect(u1 > u0, "TRIM was allowed but nothing reached the disk")
+            expect(zero_blocks(c.path) >= 64 * MiB // 4096 // 2, "the trimmed file's blocks weren't discarded on the disk")
+        else:
+            expect(u1 == u0, f"TRIM reached the disk although discards weren't allowed ({u0} -> {u1})")
+    host_verify_ntfs(c, {k: hashlib.sha256(v).hexdigest() for k, v in files.items()})
+
+    # the persistent allow-discards flag in the LUKS2 header
+    rewrite_json(c.path, lambda js: js["config"].__setitem__("flags", ["allow-discards"]))
+    n = ctx.attach("t14", c.path)
+    ctx.open(f"disk{n}", PW, f"--letter {letter}")
+    expect("discards" in ctx.status(), "the header's persistent allow-discards flag was ignored")
+    ctx.close(f"{letter}:")
+
+
+# ---------------------------------------------------------------------------
+# T15 unload, T17 pagefile
+# ---------------------------------------------------------------------------
+
+@test("T15", "driver unload refused while a volume is open, works when idle; the driver reloads")
+def t15(ctx):
+    vm = ctx.vm
+    c = ctx.container("t15", luks2(), 64 * MiB)
+    ctx.protect("t15", c.path)
+    n = ctx.attach("t15", c.path)
+    vol, _, _ = ctx.open(f"disk{n}", PW, "--no-letter")
+    code, out, _ = vm.ps("sc.exe stop winluks; \"RC=$LASTEXITCODE\"")
+    expect("RC=0" not in out, f"sc stop unloaded the driver with a volume open:\n{out}")
+    rc, out = vm.winluks("uninstall")
+    expect(rc == 4, f"uninstall with a volume open: exit code {rc}, expected 4:\n{out}")
+    expect("active" in ctx.status(), "the volume went away")
+    ctx.close(str(vol))
+    code, out, _ = vm.ps("sc.exe stop winluks; Start-Sleep 2; sc.exe query winluks")
+    expect("STOPPED" in out, f"the idle driver didn't stop:\n{out}")
+    code, out, _ = vm.ps("sc.exe start winluks; Start-Sleep 1; sc.exe query winluks")
+    expect("RUNNING" in out, f"the driver didn't start again:\n{out}")
+    rc, out = vm.winluks("version")
+    expect(rc == 0 and "self-test passed" in out, f"after reload: {out}")
+    ctx.open(f"disk{n}", PW, "--no-letter")
+    ctx.close("--all")
+
+
+@test("T17", "a paging file on an unlocked volume is refused")
+def t17(ctx):
+    vm = ctx.vm
+    c = ctx.container("t17", luks2(), 128 * MiB)
+    ctx.protect("t17", c.path)
+    n = ctx.attach("t17", c.path)
+    letter = ctx.letter()
+    ctx.open(f"disk{n}", PW, f"--letter {letter}")
+    vm.ps(f"format {letter}: /FS:NTFS /Q /Y", timeout=900)
+    code, out, _ = vm.ps(f"& {GUEST_DIR}\\fsx.exe pagefile {letter}:\\pagefile.sys 64")
+    expect("PAGEFILE_REFUSED" in out, f"a paging file was created on the unlocked volume:\n{out}")
+    ctx.close(f"{letter}:")
+
+
+# ---------------------------------------------------------------------------
+# Runner
+# ---------------------------------------------------------------------------
+
+def check_driver_log(vm):
+    log_text = vm.driver_log()
+    bad = [l for l in log_text.splitlines() if re.search(r"self-test FAILED|differs from software|leak", l)]
+    return bad
+
+
+def run_tests(vm, selected, args, label=""):
+    results = []
+    for t in selected:
+        name = t["name"] + label
+        log(f"===== {name}: {t['title']}")
+        ctx = Ctx(vm, args.seed + int(re.sub(r"\D", "", t["name"]) or 0) * 7919)
+        dumps_before = set(vm.bugchecks())
+        t0 = time.time()
+        status, msg = "PASS", ""
+        try:
+            t["fn"](ctx)
+        except Fail as e:
+            status, msg = "FAIL", str(e)
+        except Exception as e:
+            status, msg = "ERROR", f"{e!r}\n{traceback.format_exc()}"
+        try:
+            if not vm.wait(900):
+                raise RuntimeError("VM unreachable")
+            problems = ctx.cleanup()
+            new_dumps = sorted(set(vm.bugchecks()) - dumps_before)
+            if new_dumps:
+                analysis = vm.analyze_dump(new_dumps[-1].split(" ")[0])
+                problems.append(f"BUGCHECK: {new_dumps}\n{analysis[-4000:]}")
+            problems += [f"driver log: {l}" for l in check_driver_log(vm)]
+            if problems and status == "PASS":
+                status, msg = "FAIL", "\n".join(problems)
+            elif problems:
+                msg += "\n" + "\n".join(problems)
+        except Exception as e:
+            status = "ERROR" if status == "PASS" else status
+            msg += f"\ncleanup failed: {e!r}"
+        dt = time.time() - t0
+        log(f"===== {name}: {status} ({dt:.0f} s)" + (f"\n{msg}" if msg else ""))
+        results.append({"test": name, "title": t["title"], "status": status, "seconds": round(dt), "message": msg})
+        with open(RESULTS, "w") as f:
+            json.dump(results, f, indent=1)
+        if status != "PASS" and not args.keep_going:
+            break
+    return results
+
+
+def verifier(vm, on, flags=None):
+    if on:
+        vm.ps(f"verifier /flags {flags} /driver winluks.sys", timeout=120)
+    else:
+        vm.ps("verifier /reset", timeout=120)
+    vm.reboot()
+    code, out, _ = vm.ps("verifier /querysettings", timeout=120)
+    log("verifier: " + " ".join(out.split())[:300])
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--only")
+    ap.add_argument("--skip")
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--no-deploy", action="store_true")
+    ap.add_argument("--keep-going", action="store_true")
+    ap.add_argument("--verifier", action="store_true")
+    ap.add_argument("--seed", type=int, default=20261202)
+    args = ap.parse_args()
+
+    if args.list:
+        for t in TESTS:
+            print(f"{t['name']:5} {t['title']}")
+        return 0
+
+    selected = TESTS
+    if args.only:
+        want = set(args.only.split(","))
+        selected = [t for t in TESTS if t["name"] in want]
+    if args.skip:
+        skip = set(args.skip.split(","))
+        selected = [t for t in selected if t["name"] not in skip]
+
+    os.makedirs(WORK, exist_ok=True)
+    vm = VM()
+    vm.start()
+    vm.detach_all()
+    if not args.no_deploy:
+        log(vm.deploy().strip())
+
+    t0 = time.time()
+    if args.verifier:
+        # standard flags + I/O verification + deadlock detection + DMA checks + security checks
+        verifier(vm, True, "0x209BB")
+        results = run_tests(vm, [t for t in selected if t["verifier"]], args, "+verifier")
+        # randomized low-resources simulation: failures are allowed, crashes aren't
+        verifier(vm, True, "0x209BF")
+        results += run_lowres(vm, args)
+        verifier(vm, False)
+    else:
+        results = run_tests(vm, selected, args)
+
+    log("===== summary")
+    for r in results:
+        log(f"{r['test']:14} {r['status']:5} {r['seconds']:5} s  {r['title']}")
+    bad = [r for r in results if r["status"] != "PASS"]
+    log(f"{len(results) - len(bad)}/{len(results)} passed in {(time.time() - t0) / 60:.0f} min; results in {RESULTS}")
+    return 1 if bad else 0
+
+
+def run_lowres(vm, args):
+    """Under the low-resources simulation allocations fail at random: opens may fail and I/O
+    may return errors, but nothing may crash, hang or corrupt what was written successfully."""
+    ctx = Ctx(vm, args.seed)
+    t0 = time.time()
+    status, msg = "PASS", ""
+    dumps_before = set(vm.bugchecks())
+    try:
+        c = ctx.ntfs_container("lowres", luks2(), 128 * MiB, {"x.bin": gen_bytes(1, 1, 1 << 20)})
+        ctx.protect("lowres", c.path)
+        n = ctx.attach("lowres", c.path)
+        opened = 0
+        for i in range(25):
+            rc, out = vm.winluks(f"open disk{n} --letter P", passphrase=PW, timeout=300)
+            if rc == 0:
+                opened += 1
+                vm.ps("Get-ChildItem P:\\ | Out-Null; $b = New-Object byte[] 1048576; [IO.File]::WriteAllBytes('P:\\w.bin', $b); "
+                      "Remove-Item P:\\w.bin", timeout=300)
+                vm.winluks("close P: --force", timeout=300)
+        log(f"low resources: {opened}/25 opens succeeded")
+    except Exception as e:
+        status, msg = "ERROR", f"{e!r}"
+    vm.wait(900)
+    problems = ctx.cleanup()
+    new = sorted(set(vm.bugchecks()) - dumps_before)
+    if new:
+        problems.append(f"BUGCHECK: {new}\n{vm.analyze_dump(new[-1].split(' ')[0])[-4000:]}")
+    if problems:
+        status, msg = "FAIL", "\n".join(problems)
+    return [{"test": "lowres+verifier", "title": "low-resources simulation: open/write/close loops", "status": status,
+             "seconds": round(time.time() - t0), "message": msg}]
+
+
+if __name__ == "__main__":
+    sys.exit(main())

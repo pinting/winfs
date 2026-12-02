@@ -31,6 +31,9 @@ for flavor in asan o3; do
     echo "== crypto engine ($flavor) =="
     gcc $CFLAGS $INC -o "$WORK/luks_crypto_test_$flavor" "$HERE/luks_crypto_test.c" "$SRC/common/sha256.c"
     "$WORK/luks_crypto_test_$flavor" "$WORK/vectors.txt"
+    echo "== driver crypto self-test ($flavor) =="
+    gcc $CFLAGS $INC -o "$WORK/selftest_$flavor" "$HERE/selftest_main.c" "$SRC/common/luks_crypto.c" "$SRC/common/luks_selftest.c" "$SRC/common/sha256.c"
+    "$WORK/selftest_$flavor"
     echo "== libluks ($flavor) =="
     gcc $CFLAGS $INC -pthread -o "$WORK/luks_user_test_$flavor" "$HERE/luks_user_test.c" $LIB $ARGON2
     "$WORK/luks_user_test_$flavor" "$WORK/images/manifest.txt"

@@ -541,6 +541,52 @@ class Container:
         os.unlink(hdr)
 
 
+# ---- LUKS2 header surgery (as in tests/unit/gen_luks_images.py) ----
+
+def read_hdr(path, off):
+    with open(path, "rb") as f:
+        f.seek(off)
+        b = f.read(4096)
+        size = struct.unpack(">Q", b[8:16])[0]
+        f.seek(off)
+        return bytearray(f.read(size))
+
+
+def write_hdr(path, off, area, csum_alg="sha256"):
+    area = bytearray(area)
+    area[448:512] = bytes(64)
+    h = hashlib.new(csum_alg, bytes(area)).digest()
+    area[448:448 + len(h)] = h
+    with open(path, "r+b") as f:
+        f.seek(off)
+        f.write(area)
+
+
+def rewrite_json(path, fn=None, raw=None, which=("primary", "secondary"), seq_bump=1, label=None):
+    prim = read_hdr(path, 0)
+    size = len(prim)
+    for name in which:
+        off = 0 if name == "primary" else size
+        area = read_hdr(path, off)
+        js = json.loads(bytes(area[4096:]).split(b"\0", 1)[0])
+        if fn:
+            fn(js)
+        text = raw if raw is not None else json.dumps(js, separators=(",", ":")).encode()
+        assert len(text) < size - 4096
+        area[4096:] = text + bytes(size - 4096 - len(text))
+        seq = struct.unpack(">Q", area[16:24])[0] + seq_bump
+        area[16:24] = struct.pack(">Q", seq)
+        if label is not None:
+            area[24:72] = label.encode().ljust(48, b"\0")
+        write_hdr(path, off, area)
+
+
+def corrupt(path, off, n=16):
+    with open(path, "r+b") as f:
+        f.seek(off)
+        f.write(os.urandom(n))
+
+
 def make_gpt_disk(path, parts, size, sector=512):
     """parts: list of (container_path, container_size, type_code). Returns partition byte offsets."""
     sparse_file(path, size)
@@ -946,10 +992,13 @@ class VM:
         """Runs winluks.exe; passphrase (str) is piped on stdin (one line)."""
         if passphrase is not None:
             esc = passphrase.replace("'", "''")
-            script = (f"$p = '{esc}'\n"
+            # PowerShell 5.1 pipes to native programs in ASCII unless told otherwise
+            script = ("$OutputEncoding = New-Object System.Text.UTF8Encoding $false\n"
+                      f"$p = '{esc}'\n"
                       f"$out = $p | & '{GUEST_DIR}\\winluks.exe' {args} 2>&1\n")
         else:
             script = f"$out = & '{GUEST_DIR}\\winluks.exe' {args} 2>&1\n"
+        script = "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false\n" + script
         script += "$rc = $LASTEXITCODE\n$out | ForEach-Object { \"$_\" }\nWrite-Output \"WINLUKS_RC=$rc\"\n"
         code, out, err = self.ps(script, timeout=timeout)
         m = re.search(r"WINLUKS_RC=(-?\d+)", out)
@@ -1102,6 +1151,10 @@ class VM:
             self.detach(ident)
 
     def blockstats(self, ident):
+        """I/O counters of a hot-plugged disk (flush_operations, unmap_operations, ...)."""
+        for d in qmp("query-blockstats"):
+            if f"/d{ident}/" in d.get("qdev", "") or d.get("qdev", "").endswith(f"/d{ident}") or d.get("device") == "n" + ident:
+                return d["stats"]
         for d in qmp("query-blockstats", **{"query-nodes": True}):
             if d.get("node-name") == "n" + ident:
                 return d["stats"]

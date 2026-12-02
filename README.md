@@ -14,12 +14,12 @@
 > Not affiliated with or endorsed by any company mentioned here.
 
 A test environment for Windows storage drivers. `make setup` installs Windows 11
-unattended into a KVM virtual machine, and a test harness drives it from Linux: it makes
-disks on the host, hot-plugs them into the VM, lets Windows use them and checks the result
-on the host with independent tools.
+unattended into a KVM virtual machine, and a Python test suite drives it from Linux: it
+makes disks on the host, hot-plugs them into the VM, lets Windows use them and checks the
+result on the host with independent tools.
 
 It tests [WinLUKS](https://github.com/pinting/winluks), the submodule in `luks/`.
-[PLAN.md](PLAN.md) describes the environment.
+[PLAN.md](PLAN.md) describes the environment and every test.
 
 ## Setup
 
@@ -34,8 +34,11 @@ make setup      # installs Windows from ./windows.iso (ISO=...) into vm/; FORCE=
 ## Usage
 
 ```bash
-make build      # luks/dist: the driver and its CLI, test-signed
+make build      # luks/dist: the driver and its CLI; build/guest: the guest tools
 make check      # host tests: the driver's crypto core and libluks against cryptsetup
+make test       # the integration tests in the VM
+make test TEST_FLAGS="--only T3,T10 --keep-going"
+make test TEST_FLAGS="--verifier --keep-going"     # under Driver Verifier
 make start      # the VM in the background
 make stop       # shuts it down
 make clean

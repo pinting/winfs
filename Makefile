@@ -6,6 +6,7 @@
 # make stop     shut it down
 # make build    the driver (luks/), the guest tools
 # make check    host tests
+# make test     integration tests in the VM (TEST_FLAGS)
 # make clean    remove the build outputs
 
 # Each recipe runs as one bash script. Recipes call make, not $(MAKE): make -n would run
@@ -17,6 +18,7 @@ SHELL := bash
 .DEFAULT_GOAL := build
 
 ISO ?= $(CURDIR)/windows.iso
+TEST_FLAGS ?=
 
 VM := $(CURDIR)/vm
 VMCTL := /usr/bin/python3 vm/vm_ctl.py
@@ -67,7 +69,7 @@ stop_vm() {
 }
 endef
 
-.PHONY: build check setup start stop clean $(if $(FORCE),$(VM)/.setup_done)
+.PHONY: build check test setup start stop clean $(if $(FORCE),$(VM)/.setup_done)
 
 build:
 	make -C luks
@@ -77,6 +79,9 @@ build:
 
 check:
 	PYTHON=/usr/bin/python3 WORK=$(CURDIR)/build/host_tests bash tests/unit/run_host_tests.sh
+
+test: build $(VM)/.setup_done
+	/usr/bin/python3 tests/winluks_test.py $(TEST_FLAGS)
 
 setup: $(VM)/.setup_done
 

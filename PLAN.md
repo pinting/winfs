@@ -55,11 +55,11 @@ for hot-plugged USB test disks. QMP is on `vm/qmp.sock`; WinRM, RDP and VNC list
 | T6 | `fsx` on NTFS and exFAT: buffered, unbuffered, write-through and memory-mapped I/O, truncate, sparse ranges; model compare after a remount | data path incl. paging I/O |
 | T7 | Parallel stress: 4 volumes × several writers, plus a memory hog | concurrency, forward progress |
 | T8 | Close semantics: busy refusal; forced close with open handles (later writes fail, no bugcheck); reopen is intact; repeated open/write/close cycles while I/O races the close | lifecycle |
-| T9 | Flush propagation: `FlushFileBuffers` on our volume → QMP `query-blockstats` flush count of the underlying drive increases | durability plumbing |
-| T10 | Power cut: `fsx journal` with acks, QMP `system_reset` mid-write, reboot, reopen, `chkdsk`; every acknowledged operation is present | crash consistency |
+| T9 | Flush propagation: `FlushFileBuffers` on our volume and on files reaches the disk (flush counter of the cache disk below); nothing is left unflushed after close | durability plumbing |
+| T10 | Power cut with a **volatile disk cache**: the container sits on `tests/nbd_cache_server.py`, an NBD disk that keeps writes in a cache until FLUSH/FUA and on a simulated power cut persists a random subset (any version) of the unflushed atoms. A plain QEMU reset would lose nothing (unflushed data is already in host memory), so it can't catch a missing flush. Raw: blktest epochs acknowledged after each flush must survive bit-exact, and a control check claiming one more epoch must fail. NTFS: `fsx journal` with acks, reboot, reopen, `chkdsk`; every acknowledged operation is present | crash consistency |
 | T11 | USB removal: safe removal vetoed with an open file and allowed when idle; surprise removal under write load (no bugcheck, I/O fails, volume torn down); re-plug and reopen | PnP |
 | T12 | Reboot and shutdown with containers open: no hang, data flushed | shutdown |
-| T13 | Security: a standard user can't open `\\.\WinLuks` or raw-read the decrypted volume, but can use files per their ACLs; the ciphertext volume is locked while open; LUKS header bytes are unchanged after all tests | access control, header safety |
+| T13 | Security: a standard user can't open `\\.\WinLuks` or raw-read the decrypted volume, but can use files per their ACLs; the ciphertext device is exclusive while open; LUKS header bytes are unchanged after all tests | access control, header safety |
 | T14 | Read-only open (and write-protected media); TRIM on/off: with discards off nothing reaches the disk, with discards on ranges are translated and the header survives | flags |
 | T15 | `sc stop` refused while a volume is open, works when idle; the driver reloads | unload |
 | T16 | The whole suite under Driver Verifier (standard flags + I/O verification + low-resources simulation on winluks.sys); scan for bugchecks and analyze dumps with `cdb` | kernel hygiene |
