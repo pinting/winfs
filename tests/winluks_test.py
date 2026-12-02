@@ -1111,6 +1111,30 @@ def t17(ctx):
     ctx.close(f"{letter}:")
 
 
+@test("T18", "desktop: closing from the user's session while Explorer shows the drive (Explorer lets go on the remove-pending broadcast)")
+def t18(ctx):
+    vm = ctx.vm
+    c = ctx.ntfs_container("t18", luks2(), 64 * MiB, {"shown.txt": b"explorer\r\n"})
+    ctx.protect("t18", c.path)
+    n = ctx.attach("t18", c.path)
+    letter = ctx.letter()
+    ctx.open(f"disk{n}", PW, f"--letter {letter}")
+    vm.run_interactive(f"explorer.exe {letter}:\\", wait=False)
+    time.sleep(8)
+    rc, out = vm.winluks(f"close {letter}:")        # from session 0: Explorer gets no broadcast
+    log(f"close from a service session while Explorer shows the drive: exit code {rc}")
+    if rc == 0:
+        log("Explorer held no handle; reopening to test the desktop close anyway")
+        ctx.open(f"disk{n}", PW, f"--letter {letter}")
+        vm.run_interactive(f"explorer.exe {letter}:\\", wait=False)
+        time.sleep(8)
+    rc = vm.run_interactive(f"{GUEST_DIR}\\winluks.exe close {letter}: > {GUEST_DIR}\\t18_close.txt 2>&1")
+    out = ctx.guest_text(f"{GUEST_DIR}\\t18_close.txt")
+    expect(rc == 0, f"closing from the desktop with Explorer on the drive failed (exit code {rc}):\n{out}")
+    expect("no containers are open" in ctx.status(), "the volume is still open")
+    vm.ps("Unregister-ScheduledTask -TaskName wlinteractive -Confirm:$false -ErrorAction SilentlyContinue")
+
+
 # ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------

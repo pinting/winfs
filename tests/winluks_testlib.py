@@ -1019,6 +1019,29 @@ class VM:
             raise RuntimeError(f"spawning {cmdline} failed: {out} {err}")
         return int(m.group(1))
 
+    def run_interactive(self, cmdline, wait=True, timeout=300):
+        """Runs a command elevated on the interactive desktop (session 1, the logged-on admin),
+        as a user would; returns its exit code (None if not waiting)."""
+        esc = cmdline.replace("'", "''")
+        code, out, err = self.ps(
+            "$a = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument ('/c ' + '" + esc + "')\n"
+            "$p = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest\n"
+            "Register-ScheduledTask -TaskName wlinteractive -Action $a -Principal $p -Force | Out-Null\n"
+            "Start-ScheduledTask -TaskName wlinteractive", timeout=120)
+        if code != 0:
+            raise RuntimeError(f"couldn't start {cmdline} interactively: {err}")
+        if not wait:
+            return None
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            time.sleep(2)
+            code, out, _ = self.ps("$t = Get-ScheduledTask -TaskName wlinteractive; $i = $t | Get-ScheduledTaskInfo; "
+                                   "\"STATE=$($t.State) RESULT=$($i.LastTaskResult)\"", timeout=60)
+            m = re.search(r"STATE=(\w+) RESULT=(-?\d+)", out)
+            if m and m.group(1) != "Running":
+                return int(m.group(2))
+        raise RuntimeError(f"{cmdline} didn't finish on the desktop")
+
     def kill(self, pid):
         self.ps(f"Stop-Process -Id {pid} -Force -ErrorAction SilentlyContinue", timeout=60)
 
