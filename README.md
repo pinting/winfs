@@ -18,22 +18,27 @@ unattended into a KVM virtual machine, and a test harness drives it from Linux: 
 disks on the host, hot-plugs them into the VM, lets Windows use them and checks the result
 on the host with independent tools.
 
-The first driver under test is [WinLUKS](https://github.com/pinting/winluks), the
-submodule in `luks/`. [PLAN.md](PLAN.md) describes the environment.
+It tests [WinLUKS](https://github.com/pinting/winluks), the submodule in `luks/`.
+[PLAN.md](PLAN.md) describes the environment.
 
 ## Setup
 
 ```bash
 git clone --recursive git@github.com:pinting/winvol.git && cd winvol
-sudo apt-get install -y qemu-system-x86 qemu-utils ovmf swtpm swtpm-tools xorriso python3-winrm
+sudo apt-get install -y qemu-system-x86 qemu-utils ovmf swtpm swtpm-tools xorriso \
+  gcc-mingw-w64-x86-64 cmake ninja-build osslsigncode openssl cryptsetup ntfs-3g exfatprogs \
+  dosfstools fdisk gdisk 7zip python3-numpy python3-winrm python3-cryptography
 make setup      # installs Windows from ./windows.iso (ISO=...) into vm/; FORCE=1 reinstalls
 ```
 
 ## Usage
 
 ```bash
+make build      # luks/dist: the driver and its CLI, test-signed
+make check      # host tests: the driver's crypto core and libluks against cryptsetup
 make start      # the VM in the background
 make stop       # shuts it down
+make clean
 ```
 
 `vm/winrm_exec.py "<command>"` runs PowerShell in the guest; `vm/vm_ctl.py` shows the VM's

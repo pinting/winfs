@@ -4,6 +4,9 @@
 # make setup    install Windows from $(ISO) into vm/, unattended (FORCE=1 reinstalls)
 # make start    start the VM (QEMU and swtpm in the background)
 # make stop     shut it down
+# make build    the driver (luks/)
+# make check    host tests
+# make clean    remove the build outputs
 
 # Each recipe runs as one bash script. Recipes call make, not $(MAKE): make -n would run
 # a whole script that mentions $(MAKE).
@@ -11,7 +14,7 @@ SHELL := bash
 .SHELLFLAGS := -euo pipefail -c
 .ONESHELL:
 .SILENT:
-.DEFAULT_GOAL := start
+.DEFAULT_GOAL := build
 
 ISO ?= $(CURDIR)/windows.iso
 
@@ -64,7 +67,13 @@ stop_vm() {
 }
 endef
 
-.PHONY: setup start stop $(if $(FORCE),$(VM)/.setup_done)
+.PHONY: build check setup start stop clean $(if $(FORCE),$(VM)/.setup_done)
+
+build:
+	make -C luks
+
+check:
+	PYTHON=/usr/bin/python3 WORK=$(CURDIR)/build/host_tests bash tests/unit/run_host_tests.sh
 
 setup: $(VM)/.setup_done
 
@@ -102,3 +111,7 @@ start: $(VM)/.setup_done
 stop:
 	$(stop_vm)
 	stop_vm
+
+clean:
+	rm -rf build
+	make -C luks clean

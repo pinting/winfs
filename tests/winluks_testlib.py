@@ -1,0 +1,857 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Copyright (C) 2026 Dénes Tornyi
+"""Host-side helpers for the WinLUKS integration tests.
+
+Oracle independence: container payloads are encrypted and decrypted by cryptsetup
+itself (offline `reencrypt`, rootless) - never by code of ours - so a mistake shared
+by the driver and a home-grown encryptor (IV units, ESSIV, sector sizes) can't hide.
+File systems are made and checked by independent tools too: mkntfs/ntfscp/ntfsfix,
+7-Zip (NTFS reader), mkfs.exfat/fsck.exfat, a small exFAT reader below, and Windows'
+own format/chkdsk."""
+
+import functools
+import hashlib
+import http.server
+import json
+import os
+import re
+import shutil
+import socket
+import socketserver
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+
+import numpy as np
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+VM_DIR = os.path.join(ROOT, "vm")
+QMP_SOCK = os.path.join(VM_DIR, "qmp.sock")
+DIST = os.path.join(ROOT, "luks", "dist")
+WORK = os.path.join(ROOT, "build", "winluks-test")
+GUEST_DIR = r"C:\winluks"
+MiB = 1024 * 1024
+GiB = 1024 * MiB
+_M64 = (1 << 64) - 1
+
+
+def log(msg):
+    print(time.strftime("%H:%M:%S"), msg, flush=True)
+
+
+def run(cmd, inp=None, check=True, timeout=1800):
+    r = subprocess.run(cmd, input=inp, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+    if check and r.returncode != 0:
+        raise RuntimeError(f"{' '.join(cmd)} failed ({r.returncode}): {r.stderr.decode(errors='replace')}"
+                           f"{r.stdout.decode(errors='replace')[-2000:]}")
+    return r
+
+
+# ---------------------------------------------------------------------------
+# Deterministic content shared with the C tools (tests/guest/*.c)
+# ---------------------------------------------------------------------------
+
+class Rng:
+    """xorshift64* (as in tests/guest/fsx.c)."""
+
+    def __init__(self, seed, stream):
+        self.x = (seed * 0x9E3779B97F4A7C15 + (stream + 1) * 0xD1B54A32D192ED03) & _M64
+        if self.x == 0:
+            self.x = 1
+
+    def next(self):
+        x = self.x
+        x ^= x >> 12
+        x ^= (x << 25) & _M64
+        x ^= x >> 27
+        self.x = x
+        return (x * 0x2545F4914F6CDD1D) & _M64
+
+
+def gen_bytes(seed, stream, length):
+    if length <= 0:
+        return b""
+    r = Rng(seed, stream)
+    n = (length + 7) // 8
+    return struct.pack(f"<{n}Q", *[r.next() for _ in range(n)])[:length]
+
+
+def gen_u64(seed, stream):
+    return Rng(seed, stream).next()
+
+
+def block_pattern(seed, first_unit, gens):
+    """Content of consecutive 512-byte units (tests/guest/blktest.c): word w of unit u at
+    generation g is splitmix64(seed*K1 + u*K2 + g*K3 + w). gens: array of generations."""
+    gens = np.asarray(gens, dtype=np.uint64)
+    n = len(gens)
+    with np.errstate(over="ignore"):
+        u = np.arange(first_unit, first_unit + n, dtype=np.uint64)
+        base = (np.uint64(seed) * np.uint64(0x9E3779B97F4A7C15) + u * np.uint64(0xD1B54A32D192ED03) +
+                gens * np.uint64(0x94D049BB133111EB))
+        x = base[:, None] + np.arange(64, dtype=np.uint64)[None, :]
+        x ^= x >> np.uint64(30)
+        x *= np.uint64(0xBF58476D1CE4E5B9)
+        x ^= x >> np.uint64(27)
+        x *= np.uint64(0x94D049BB133111EB)
+        x ^= x >> np.uint64(31)
+    return x.astype("<u8").tobytes()
+
+
+def write_pattern_image(path, size, seed):
+    """Fills a plaintext payload with generation-0 blocks."""
+    units = size // 512
+    with open(path, "wb") as f:
+        step = 8192
+        for u in range(0, units, step):
+            k = min(step, units - u)
+            f.write(block_pattern(seed, u, np.zeros(k, dtype=np.uint64)))
+
+
+def check_pattern_image(path, seed, gens, offset=0):
+    """Compares a decrypted payload against the generation map. Returns bad unit ranges."""
+    gens = np.asarray(gens, dtype=np.uint64)
+    bad = []
+    with open(path, "rb") as f:
+        f.seek(offset)
+        step = 8192
+        for u in range(0, len(gens), step):
+            k = min(step, len(gens) - u)
+            got = f.read(k * 512)
+            exp = block_pattern(seed, u, gens[u:u + k])
+            if got != exp:
+                a = np.frombuffer(got.ljust(k * 512, b"\0"), dtype=np.uint8).reshape(k, 512)
+                b = np.frombuffer(exp, dtype=np.uint8).reshape(k, 512)
+                diff = np.nonzero((a != b).any(axis=1))[0]
+                for d in diff[:20]:
+                    bad.append(int(u + d))
+                if len(bad) > 100:
+                    break
+    return bad
+
+
+def parse_gen_map(text):
+    """blktest's final state: lines "start count gen" (run-length encoded)."""
+    runs = []
+    total = 0
+    for line in text.splitlines():
+        p = line.split()
+        if len(p) == 3 and p[0].isdigit():
+            s, c, g = int(p[0]), int(p[1]), int(p[2])
+            if s != total:
+                raise RuntimeError(f"gap in generation map at unit {total}")
+            runs.append((c, g))
+            total += c
+    gens = np.empty(total, dtype=np.uint64)
+    pos = 0
+    for c, g in runs:
+        gens[pos:pos + c] = g
+        pos += c
+    return gens
+
+
+def make_tree(root, seed, spec="mixed"):
+    """Deterministic file tree; returns {relative posix path: sha256}."""
+    if os.path.exists(root):
+        shutil.rmtree(root)
+    os.makedirs(root)
+    sizes = [0, 1, 511, 512, 513, 4095, 4096, 4097, 65535, 65536, 65537, 1048575, 1048576 + 3, 7 * MiB + 17, 33 * MiB + 5]
+    names = []
+    for i, s in enumerate(sizes):
+        names.append((f"size_{s}.bin", s))
+    names.append(("unicode_\u00e1rv\u00edzt\u0171r\u0151_\u65e5\u672c\u8a9e_\u0434\u0430\u043d\u043d\u044b\u0435.txt", 12345))
+    names.append(("long_" + "x" * 200 + ".dat", 777))
+    if spec == "mixed":
+        for d in range(4):
+            for f in range(60):
+                names.append((f"dir{d}/sub{f % 3}/small_{f:03d}.bin", int(gen_u64(seed, 50000 + d * 100 + f) % 20000)))
+    out = {}
+    for i, (name, size) in enumerate(names):
+        p = os.path.join(root, *name.split("/"))
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        data = gen_bytes(seed, 10000 + i, size)
+        with open(p, "wb") as f:
+            f.write(data)
+        out[name] = hashlib.sha256(data).hexdigest()
+    return out
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(4 * MiB)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+def tree_hashes(root):
+    out = {}
+    for d, _, files in os.walk(root):
+        for fn in files:
+            p = os.path.join(d, fn)
+            out[os.path.relpath(p, root).replace(os.sep, "/")] = sha256_file(p)
+    return out
+
+
+def compare_trees(expected, got, ignore=()):
+    problems = []
+    for k, h in expected.items():
+        if k not in got:
+            problems.append(f"missing: {k}")
+        elif got[k] != h:
+            problems.append(f"content differs: {k}")
+    for k in got:
+        if k not in expected and not any(k.startswith(i) for i in ignore):
+            problems.append(f"unexpected: {k}")
+    return problems
+
+
+# ---------------------------------------------------------------------------
+# Images: plaintext file systems, LUKS containers (cryptsetup), partition tables
+# ---------------------------------------------------------------------------
+
+def copy_region(src, src_off, dst, dst_off, length, create=False):
+    if create:
+        with open(dst, "wb") as f:
+            f.truncate(dst_off + length)
+    with open(src, "rb") as fi, open(dst, "r+b") as fo:
+        fi.seek(src_off)
+        fo.seek(dst_off)
+        left = length
+        while left > 0:
+            b = fi.read(min(8 * MiB, left))
+            if not b:
+                raise RuntimeError(f"{src} is shorter than expected")
+            fo.write(b)
+            left -= len(b)
+
+
+def region_sha256(path, offset, length):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        f.seek(offset)
+        left = length
+        while left > 0:
+            b = f.read(min(8 * MiB, left))
+            if not b:
+                break
+            h.update(b)
+            left -= len(b)
+    return h.hexdigest()
+
+
+def sparse_file(path, size):
+    if os.path.exists(path):
+        os.unlink(path)
+    with open(path, "wb") as f:
+        f.truncate(size)
+
+
+def mkntfs(path, size, label, sector=512, files=None):
+    """NTFS made on Linux (ntfs-3g's mkntfs), optionally with root-directory files (ntfscp)."""
+    sparse_file(path, size)
+    run(["mkntfs", "-F", "-Q", "-q", "-s", str(sector), "-L", label, path])
+    for name, data in (files or {}).items():
+        tmp = path + ".src"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        run(["ntfscp", "-f", path, tmp, name])
+        os.unlink(tmp)
+
+
+def mkexfat(path, size, label, sector=512):
+    sparse_file(path, size)
+    run(["mkfs.exfat", "-s", str(sector), "-L", label, path])
+
+
+DATA_OFFSET = 16 * MiB
+CS = ["cryptsetup", "--batch-mode", "--disable-locks"]
+OFFLINE = ["--force-offline-reencrypt"]
+
+
+def _arg(args, name, default=None):
+    return args[args.index(name) + 1] if name in args else default
+
+
+class Container:
+    """A LUKS container (native luksFormat header) whose payload cryptsetup encrypted.
+
+    fmt_args: luksFormat arguments; must include --type, --cipher and --key-size.
+    pw: passphrase bytes (or the key file content)."""
+
+    def __init__(self, name, path, pw, fmt_args, payload_size, data_offset=DATA_OFFSET):
+        self.name = name
+        self.path = path
+        self.pw = pw
+        self.fmt_args = list(fmt_args)
+        self.payload_size = payload_size
+        self.data_offset = data_offset
+        self.uuid = None
+        self.sector = None
+        self.luks1 = _arg(self.fmt_args, "--type") == "luks1"
+
+    @property
+    def total_size(self):
+        return self.data_offset + self.payload_size
+
+    def create(self, plain_image=None):
+        cipher = _arg(self.fmt_args, "--cipher")
+        key_bits = int(_arg(self.fmt_args, "--key-size"))
+        vk = os.urandom(key_bits // 8)
+        vkfile = self.path + ".vk"
+        with open(vkfile, "wb") as f:
+            f.write(vk)
+        try:
+            sparse_file(self.path, self.total_size)
+            off = (["--align-payload", str(self.data_offset // 512)] if self.luks1
+                   else ["--offset", str(self.data_offset // 512)])
+            run(CS + ["luksFormat", "--key-file", "-", "--volume-key-file", vkfile] + off + self.fmt_args + [self.path], self.pw)
+            if self.luks1:
+                self.sector = 512
+            else:
+                seg = json.loads(run(["cryptsetup", "luksDump", "--dump-json-metadata", self.path]).stdout)["segments"]["0"]
+                assert int(seg["offset"]) == self.data_offset, seg
+                self.sector = int(seg["sector_size"])
+            with open(self.path, "rb") as f:
+                self.uuid = f.read(208)[168:204].decode()
+            if plain_image:
+                # cryptsetup encrypts a scratch copy with the same volume key; we only move ciphertext
+                scratch = self.path + ".scratch"
+                if os.path.exists(scratch):
+                    os.unlink(scratch)
+                shutil.copyfile(plain_image, scratch)
+                with open(scratch, "r+b") as f:
+                    f.truncate(self.payload_size + 2 * DATA_OFFSET)
+                run(CS + OFFLINE + ["reencrypt", "--encrypt", "--type", "luks2", "--cipher", cipher, "--key-size", str(key_bits),
+                                    "--sector-size", str(self.sector), "--volume-key-file", vkfile, "--pbkdf", "pbkdf2",
+                                    "--pbkdf-force-iterations", "1000", "--reduce-device-size", str(2 * DATA_OFFSET // 512) + "s",
+                                    "--key-file", "-", scratch], b"scratch")
+                info = json.loads(run(["cryptsetup", "luksDump", "--dump-json-metadata", scratch]).stdout)
+                seg = info["segments"]["0"]
+                assert int(seg["offset"]) == DATA_OFFSET and int(seg["iv_tweak"]) == 0, seg
+                copy_region(scratch, DATA_OFFSET, self.path, self.data_offset, self.payload_size)
+                os.unlink(scratch)
+        finally:
+            os.unlink(vkfile)
+        return self
+
+    def header_hash(self, disk=None, base=0):
+        return region_sha256(disk or self.path, base, self.data_offset)
+
+    def decrypt_to(self, plain_image, disk=None, base=0):
+        """Decrypts the payload with cryptsetup (offline reencrypt --decrypt) into plain_image."""
+        tmp = plain_image + ".container"
+        hdr = plain_image + ".hdr"
+        for f in (tmp, hdr):
+            if os.path.exists(f):
+                os.unlink(f)
+        copy_region(disk or self.path, base, tmp, 0, self.total_size, create=True)
+        if self.luks1:  # offline LUKS1 reencryption needs a loop device: convert (metadata only)
+            run(CS + ["convert", "--type", "luks2", tmp])
+        run(CS + OFFLINE + ["reencrypt", "--decrypt", "--header", hdr, "--key-file", "-", tmp], self.pw)
+        # cryptsetup moves the plaintext to the start of the device
+        copy_region(tmp, 0, plain_image, 0, self.payload_size, create=True)
+        os.unlink(tmp)
+        os.unlink(hdr)
+
+
+def make_gpt_disk(path, parts, size, sector=512):
+    """parts: list of (container_path, container_size, type_code). Returns partition byte offsets."""
+    sparse_file(path, size)
+    cmd = ["sgdisk", "-o"]
+    if sector != 512:
+        cmd = ["sgdisk", "-o"]
+    for i, (_, csize, typ) in enumerate(parts, 1):
+        cmd += [f"-n{i}:0:+{csize // 1024}K", f"-t{i}:{typ}", f"-c{i}:part{i}"]
+    run(cmd + [path])
+    offsets = []
+    for i, (cpath, csize, _) in enumerate(parts, 1):
+        out = run(["sgdisk", "-i", str(i), path]).stdout.decode()
+        first = int(re.search(r"First sector: (\d+)", out).group(1))
+        offsets.append(first * 512)
+        copy_region(cpath, 0, path, first * 512, csize)
+    return offsets
+
+
+def make_mbr_disk(path, parts, size):
+    """parts: list of (container_path, container_size, mbr_type). Partitions start at 1 MiB, aligned."""
+    sparse_file(path, size)
+    entries = b""
+    offsets = []
+    pos = MiB
+    for cpath, csize, typ in parts:
+        lba, cnt = pos // 512, csize // 512
+        entries += struct.pack("<B3sB3sII", 0, b"\xfe\xff\xff", typ, b"\xfe\xff\xff", lba, cnt)
+        copy_region(cpath, 0, path, pos, csize)
+        offsets.append(pos)
+        pos += (csize + MiB - 1) // MiB * MiB
+    mbr = bytearray(512)
+    mbr[440:444] = os.urandom(4)
+    mbr[446:446 + len(entries)] = entries
+    mbr[510:512] = b"\x55\xaa"
+    with open(path, "r+b") as f:
+        f.write(mbr)
+    return offsets
+
+
+# ---------------------------------------------------------------------------
+# File system checks on the host
+# ---------------------------------------------------------------------------
+
+def _ntfs_as_512(image):
+    """7-Zip only reads NTFS with 512-byte sectors. Large-sector images get a copy whose
+    boot sector describes the same layout in 512-byte units (everything else in NTFS is
+    addressed in clusters or bytes, and fixups always use a 512-byte stride)."""
+    with open(image, "rb") as f:
+        bs = bytearray(f.read(512))
+    if bs[3:11] != b"NTFS    ":
+        raise RuntimeError(f"{image}: no NTFS boot sector")
+    bps = struct.unpack_from("<H", bs, 11)[0]
+    if bps == 512:
+        return image, False
+    k = bps // 512
+    spc = bs[13]
+    spc = spc if spc <= 0x80 else 1 << (256 - spc)
+    nspc = spc * k
+    struct.pack_into("<H", bs, 11, 512)
+    bs[13] = nspc if nspc <= 0x80 else 256 - (nspc.bit_length() - 1)
+    struct.pack_into("<Q", bs, 40, struct.unpack_from("<Q", bs, 40)[0] * k)
+    tmp = image + ".512"
+    run(["cp", "--reflink=auto", "--sparse=always", image, tmp])
+    with open(tmp, "r+b") as f:
+        f.write(bs)
+    return tmp, True
+
+
+def ntfs_extract(image, outdir):
+    """Extracts an NTFS image with 7-Zip (an NTFS reader independent of ntfs-3g)."""
+    if os.path.exists(outdir):
+        shutil.rmtree(outdir)
+    os.makedirs(outdir)
+    src, tmp = _ntfs_as_512(image)
+    try:
+        r = run(["7z", "x", "-y", "-snl", f"-o{outdir}", src], check=False)
+    finally:
+        if tmp:
+            os.unlink(src)
+    if r.returncode != 0:
+        raise RuntimeError(f"7z couldn't extract {image}: {(r.stdout + r.stderr).decode(errors='replace')[-1500:]}")
+    # 7-Zip shows NTFS metadata as [SYSTEM] and $-files; drop them
+    for n in os.listdir(outdir):
+        if n.startswith("$") or n.startswith("[") or n == "System Volume Information":
+            p = os.path.join(outdir, n)
+            shutil.rmtree(p) if os.path.isdir(p) else os.unlink(p)
+    return tree_hashes(outdir)
+
+
+def ntfs_check(image):
+    """ntfs-3g's consistency check (no changes). Returns (ok, output)."""
+    r = run(["ntfsfix", "-n", image], check=False)
+    out = (r.stdout + r.stderr).decode(errors="replace")
+    return r.returncode == 0 and "corrupt" not in out.lower(), out
+
+
+def exfat_check(image):
+    r = run(["fsck.exfat", "-n", "-v", image], check=False)
+    return r.returncode == 0, (r.stdout + r.stderr).decode(errors="replace")
+
+
+class ExFat:
+    """Minimal read-only exFAT reader, written from the specification (an oracle
+    independent of both Windows and exfatprogs)."""
+
+    def __init__(self, path):
+        self.f = open(path, "rb")
+        bs = self.f.read(512)
+        if bs[3:11] != b"EXFAT   ":
+            raise RuntimeError("not exFAT")
+        self.fat_off = struct.unpack_from("<I", bs, 80)[0]
+        self.heap_off = struct.unpack_from("<I", bs, 88)[0]
+        self.clusters = struct.unpack_from("<I", bs, 92)[0]
+        self.root = struct.unpack_from("<I", bs, 96)[0]
+        self.bps = 1 << bs[108]
+        self.spc = 1 << bs[109]
+        self.csize = self.bps * self.spc
+
+    def close(self):
+        self.f.close()
+
+    def fat(self, c):
+        self.f.seek(self.fat_off * self.bps + c * 4)
+        return struct.unpack("<I", self.f.read(4))[0]
+
+    def read_chain(self, first, length, nofat):
+        out = bytearray()
+        if first == 0 or length == 0:
+            return bytes(out)
+        c = first
+        n = (length + self.csize - 1) // self.csize
+        for i in range(n):
+            if c < 2 or c >= self.clusters + 2:
+                raise RuntimeError(f"bad cluster {c}")
+            self.f.seek(self.heap_off * self.bps + (c - 2) * self.csize)
+            out += self.f.read(self.csize)
+            c = c + 1 if nofat else self.fat(c)
+        return bytes(out[:length])
+
+    def dir_entries(self, data):
+        i = 0
+        while i + 32 <= len(data):
+            t = data[i]
+            if t == 0:
+                return
+            if t == 0x85:
+                sec = data[i + 1]
+                attrs = struct.unpack_from("<H", data, i + 4)[0]
+                se = data[i + 32:i + 64]
+                if se[0] != 0xC0:
+                    raise RuntimeError("missing stream extension")
+                flags = se[1]
+                namelen = se[3]
+                vlen = struct.unpack_from("<Q", se, 8)[0]
+                first = struct.unpack_from("<I", se, 20)[0]
+                dlen = struct.unpack_from("<Q", se, 24)[0]
+                name = b""
+                for k in range(2, sec + 1):
+                    ne = data[i + 32 * k:i + 32 * k + 32]
+                    if ne[0] != 0xC1:
+                        raise RuntimeError("missing file name entry")
+                    name += ne[2:32]
+                name = name[:namelen * 2].decode("utf-16-le")
+                yield name, bool(attrs & 0x10), first, vlen, dlen, bool(flags & 2)
+                i += 32 * (sec + 1)
+            else:
+                i += 32
+
+    def walk(self, first=None, length=None, nofat=False, prefix=""):
+        if first is None:
+            # root directory: follow the FAT to its end
+            data = bytearray()
+            c = self.root
+            while 2 <= c < self.clusters + 2:
+                self.f.seek(self.heap_off * self.bps + (c - 2) * self.csize)
+                data += self.f.read(self.csize)
+                c = self.fat(c)
+        else:
+            data = self.read_chain(first, length, nofat)
+        for name, isdir, cl, vlen, dlen, nf in self.dir_entries(bytes(data)):
+            p = prefix + name
+            if isdir:
+                yield from self.walk(cl, dlen, nf, p + "/")
+            else:
+                yield p, cl, vlen, dlen, nf
+
+    def tree_hashes(self):
+        out = {}
+        for p, cl, vlen, dlen, nf in self.walk():
+            data = self.read_chain(cl, dlen, nf)[:vlen]
+            out[p] = hashlib.sha256(data).hexdigest()
+        return out
+
+
+# ---------------------------------------------------------------------------
+# QMP
+# ---------------------------------------------------------------------------
+
+class QMP:
+    def __init__(self, path=QMP_SOCK):
+        self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.s.settimeout(60)
+        self.s.connect(path)
+        self.f = self.s.makefile("rwb", buffering=0)
+        self.f.readline()
+        self.events = []
+        self.cmd("qmp_capabilities")
+
+    def cmd(self, name, **args):
+        msg = {"execute": name}
+        if args:
+            msg["arguments"] = args
+        self.f.write((json.dumps(msg) + "\n").encode())
+        while True:
+            resp = json.loads(self.f.readline().decode())
+            if "event" in resp:
+                self.events.append(resp)
+                continue
+            if "error" in resp:
+                raise RuntimeError(f"QMP {name} failed: {resp['error']}")
+            return resp.get("return")
+
+    def close(self):
+        self.s.close()
+
+
+def qmp(name, **args):
+    q = QMP()
+    try:
+        return q.cmd(name, **args)
+    finally:
+        q.close()
+
+
+# ---------------------------------------------------------------------------
+# The VM
+# ---------------------------------------------------------------------------
+
+class VM:
+    def __init__(self, endpoint="http://127.0.0.1:5985/wsman", user="admin", password="KvmTest123!"):
+        import winrm
+        self.winrm = winrm
+        self.endpoint, self.user, self.password = endpoint, user, password
+        self.usb = {}          # id -> image
+        self.httpd = None
+        self.serve_dir = None
+
+    # ---- lifecycle ----
+
+    def running(self):
+        pid = os.path.join(VM_DIR, "qemu.pid")
+        if not os.path.exists(pid):
+            return False
+        try:
+            os.kill(int(open(pid).read().strip()), 0)
+            return True
+        except (OSError, ValueError):
+            return False
+
+    def start(self):
+        if not self.running():
+            run(["make", "-s", "-C", ROOT, "start"])
+        if not self.wait(900):
+            raise RuntimeError("WinRM didn't come up")
+
+    def stop(self):
+        run(["make", "-s", "-C", ROOT, "stop"], check=False)
+        self.usb.clear()
+
+    def wait(self, seconds=600):
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            try:
+                code, out, _ = self.ps("Write-Output WINRM_OK", timeout=15)
+                if code == 0 and "WINRM_OK" in out:
+                    return True
+            except Exception:
+                pass
+            time.sleep(3)
+        return False
+
+    def reboot(self, timeout=900):
+        """Guest-initiated restart (orderly shutdown)."""
+        try:
+            self.ps("shutdown.exe /r /t 0 /f", timeout=30)
+        except Exception:
+            pass
+        time.sleep(20)
+        if not self.wait(timeout):
+            raise RuntimeError("VM didn't come back after a reboot")
+
+    def hard_reset(self, timeout=900):
+        """Presses reset: no flush, no shutdown (a power cut for the guest)."""
+        qmp("system_reset")
+        time.sleep(15)
+        if not self.wait(timeout):
+            raise RuntimeError("VM didn't come back after a reset")
+
+    # ---- commands ----
+
+    LOADER = ("$s = [Console]::In.ReadToEnd(); "
+              "Invoke-Expression ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($s.Trim())))")
+
+    def ps(self, script, timeout=600, check=False):
+        import base64
+        s = self.winrm.Session(self.endpoint, auth=(self.user, self.password), transport="basic",
+                               read_timeout_sec=timeout + 30, operation_timeout_sec=timeout)
+        script = "$ProgressPreference='SilentlyContinue'\n" + script
+        p = s.protocol
+        shell = p.open_shell()
+        try:
+            enc = base64.b64encode(self.LOADER.encode("utf-16-le")).decode()
+            cmd = p.run_command(shell, "powershell", ["-NoProfile", "-NonInteractive", "-EncodedCommand", enc])
+            p.send_command_input(shell, cmd, base64.b64encode(script.encode("utf-8")) + b"\r\n", end=True)
+            raw_out, raw_err, code = p.get_command_output(shell, cmd)
+            p.cleanup_command(shell, cmd)
+        finally:
+            p.close_shell(shell)
+        if raw_err.startswith(b"#< CLIXML"):
+            raw_err = s._clean_error_msg(raw_err)
+            if isinstance(raw_err, bytes) and raw_err.startswith(b"#< CLIXML"):
+                raw_err = b""  # progress records only
+        out = raw_out.decode("utf-8", errors="replace")
+        err = raw_err.decode("utf-8", errors="replace") if isinstance(raw_err, bytes) else raw_err
+        if check and code != 0:
+            raise RuntimeError(f"PowerShell failed ({code}):\n{script[:3000]}\n--- stdout ---\n{out[-4000:]}\n--- stderr ---\n{err[-4000:]}")
+        return code, out, err
+
+    def winluks(self, args, passphrase=None, timeout=600, check=False):
+        """Runs winluks.exe; passphrase (str) is piped on stdin (one line)."""
+        if passphrase is not None:
+            esc = passphrase.replace("'", "''")
+            script = (f"$p = '{esc}'\n"
+                      f"$out = $p | & '{GUEST_DIR}\\winluks.exe' {args} 2>&1\n")
+        else:
+            script = f"$out = & '{GUEST_DIR}\\winluks.exe' {args} 2>&1\n"
+        script += "$rc = $LASTEXITCODE\n$out | ForEach-Object { \"$_\" }\nWrite-Output \"WINLUKS_RC=$rc\"\n"
+        code, out, err = self.ps(script, timeout=timeout)
+        m = re.search(r"WINLUKS_RC=(-?\d+)", out)
+        rc = int(m.group(1)) if m else -1
+        out = re.sub(r"WINLUKS_RC=-?\d+\s*", "", out)
+        if check and rc != 0:
+            raise RuntimeError(f"winluks {args} failed ({rc}):\n{out}\n{err}")
+        return rc, out
+
+    # ---- file transfer (HTTP from the QEMU user-net host address 10.0.2.2) ----
+
+    def _serve(self):
+        if self.httpd:
+            return
+        self.serve_dir = tempfile.mkdtemp(prefix="winluks_serve_")
+
+        class Quiet(http.server.SimpleHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+        self.httpd = socketserver.ThreadingTCPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=self.serve_dir))
+        self.httpd.daemon_threads = True
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def push(self, files, dest_dir=GUEST_DIR):
+        """Copies host files into a guest directory, verifying their hashes."""
+        self._serve()
+        port = self.httpd.server_address[1]
+        lines = [f"New-Item -ItemType Directory -Force '{dest_dir}' | Out-Null", "$ErrorActionPreference='Stop'"]
+        for f in files:
+            name = os.path.basename(f)
+            shutil.copy2(f, os.path.join(self.serve_dir, name))
+            h = sha256_file(f).upper()
+            lines.append(f"Invoke-WebRequest -UseBasicParsing -Uri 'http://10.0.2.2:{port}/{name}' -OutFile '{dest_dir}\\{name}.part'")
+            lines.append(f"if ((Get-FileHash '{dest_dir}\\{name}.part' -Algorithm SHA256).Hash -ne '{h}') {{ throw 'hash mismatch: {name}' }}")
+            lines.append(f"Move-Item -Force '{dest_dir}\\{name}.part' '{dest_dir}\\{name}'")
+        self.ps("\n".join(lines), timeout=1800, check=True)
+
+    def push_tree(self, local_root, dest_dir):
+        """Copies a directory tree into the guest (as a zip, extracted there)."""
+        self._serve()
+        z = shutil.make_archive(os.path.join(self.serve_dir, "tree"), "zip", local_root)
+        port = self.httpd.server_address[1]
+        self.ps(f"$ErrorActionPreference='Stop'\n"
+                f"Remove-Item -Recurse -Force '{dest_dir}' -ErrorAction SilentlyContinue\n"
+                f"Invoke-WebRequest -UseBasicParsing -Uri 'http://10.0.2.2:{port}/{os.path.basename(z)}' -OutFile 'C:\\tree.zip'\n"
+                f"Add-Type -AssemblyName System.IO.Compression.FileSystem\n"
+                f"[IO.Compression.ZipFile]::ExtractToDirectory('C:\\tree.zip', '{dest_dir}')\n"
+                f"Remove-Item 'C:\\tree.zip'", timeout=1800, check=True)
+
+    def guest_tree_hashes(self, root):
+        """{relative posix path: sha256} of a guest directory."""
+        code, out, err = self.ps(
+            f"$root = (Resolve-Path -LiteralPath '{root}').ProviderPath.TrimEnd('\\')\n"
+            "Get-ChildItem -LiteralPath $root -Recurse -File -Force | Where-Object { $_.FullName -notlike '*System Volume Information*' -and $_.FullName -notlike '*$RECYCLE.BIN*' } | ForEach-Object {\n"
+            "  $h = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash\n"
+            "  $rel = $_.FullName.Substring($root.Length + 1).Replace('\\', '/')\n"
+            "  Write-Output (\"H \" + $h + \" \" + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($rel)))\n"
+            "}", timeout=3600)
+        res = {}
+        import base64
+        for line in out.splitlines():
+            p = line.strip().split(" ")
+            if len(p) == 3 and p[0] == "H":
+                res[base64.b64decode(p[2]).decode("utf-8")] = p[1].lower()
+        if code != 0:
+            raise RuntimeError(f"hashing {root} failed: {err}")
+        return res
+
+    # ---- disks (USB storage, hot-pluggable) ----
+
+    def attach(self, ident, image, sector=512, phys=None, removable=False, readonly=False, serial=None):
+        """Hot-plugs an image as a USB disk."""
+        q = QMP()
+        try:
+            q.cmd("blockdev-add", **{"driver": "raw", "node-name": "n" + ident, "read-only": readonly, "discard": "unmap",
+                                      "file": {"driver": "file", "filename": image, "aio": "threads"}, "cache": {"direct": False}})
+            q.cmd("device_add", driver="usb-storage", id="d" + ident, drive="n" + ident, bus="xhci.0", removable=removable,
+                  serial=serial or ("WL" + ident.upper())[:20], logical_block_size=sector, physical_block_size=phys or sector)
+        finally:
+            q.close()
+        self.usb[ident] = image
+
+    def detach(self, ident, wait=30):
+        """Unplugs a USB disk (a surprise removal for the guest) and releases the image."""
+        q = QMP()
+        try:
+            try:
+                q.cmd("device_del", id="d" + ident)
+            except RuntimeError as e:
+                if "not found" not in str(e):
+                    raise
+            deadline = time.time() + wait
+            while time.time() < deadline:
+                devs = q.cmd("qom-list", path="/machine/peripheral")
+                if not any(d["name"] == "d" + ident for d in devs):
+                    break
+                time.sleep(0.5)
+            for attempt in range(10):
+                try:
+                    q.cmd("blockdev-del", **{"node-name": "n" + ident})
+                    break
+                except RuntimeError as e:
+                    if "Failed to find node" in str(e):
+                        break
+                    if attempt == 9:
+                        raise
+                    time.sleep(1)
+        finally:
+            q.close()
+        self.usb.pop(ident, None)
+
+    def detach_all(self):
+        for ident in list(self.usb):
+            self.detach(ident)
+
+    def blockstats(self, ident):
+        for d in qmp("query-blockstats", **{"query-nodes": True}):
+            if d.get("node-name") == "n" + ident:
+                return d["stats"]
+        return None
+
+    def wait_disk(self, serial, timeout=60):
+        """Waits for a USB disk to show up; returns its disk number."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            code, out, _ = self.ps(f"(Get-Disk | Where-Object {{ $_.SerialNumber -like '*{serial}*' }} | Select-Object -First 1).Number",
+                                   timeout=60)
+            out = out.strip()
+            if out.isdigit():
+                return int(out)
+            time.sleep(2)
+        raise RuntimeError(f"disk {serial} didn't appear in the guest")
+
+    def wait_disk_gone(self, serial, timeout=60):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            code, out, _ = self.ps(f"(Get-Disk | Where-Object {{ $_.SerialNumber -like '*{serial}*' }}).Number", timeout=60)
+            if not out.strip():
+                return
+            time.sleep(2)
+
+    # ---- diagnostics ----
+
+    def bugchecks(self):
+        """Lists crash dumps (minidumps / MEMORY.DMP) in the guest."""
+        code, out, _ = self.ps("Get-ChildItem C:\\Windows\\Minidump\\*.dmp, C:\\Windows\\MEMORY.DMP -ErrorAction SilentlyContinue | "
+                               "ForEach-Object { $_.FullName + ' ' + $_.LastWriteTime.ToString('s') }", timeout=60)
+        return [l.strip() for l in out.splitlines() if l.strip()]
+
+    def analyze_dump(self, path):
+        cdb = r"C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe"
+        code, out, _ = self.ps(f"& '{cdb}' -z '{path}' -c '!analyze -v; q' 2>&1 | Select-Object -Last 120", timeout=900)
+        return out
+
+    def driver_log(self):
+        rc, out = self.winluks("log", timeout=60)
+        return out
