@@ -1,0 +1,3 @@
+[submodule "luks"]
+	path = luks
+	url = git@github.com:pinting/winluks.git
