@@ -4,7 +4,7 @@
 # make setup    install Windows from $(ISO) into vm/, unattended (FORCE=1 reinstalls)
 # make start    start the VM (QEMU and swtpm in the background)
 # make stop     shut it down
-# make build    the driver (luks/)
+# make build    the driver (luks/), the guest tools
 # make check    host tests
 # make clean    remove the build outputs
 
@@ -71,6 +71,9 @@ endef
 
 build:
 	make -C luks
+	cmake -G Ninja -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc -DCMAKE_BUILD_TYPE=Release \
+		-S tests/guest -B build/guest >/dev/null
+	cmake --build build/guest
 
 check:
 	PYTHON=/usr/bin/python3 WORK=$(CURDIR)/build/host_tests bash tests/unit/run_host_tests.sh

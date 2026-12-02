@@ -31,6 +31,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VM_DIR = os.path.join(ROOT, "vm")
 QMP_SOCK = os.path.join(VM_DIR, "qmp.sock")
 DIST = os.path.join(ROOT, "luks", "dist")
+TOOLS = os.path.join(ROOT, "build", "guest")
 WORK = os.path.join(ROOT, "build", "winluks-test")
 GUEST_DIR = r"C:\winluks"
 MiB = 1024 * 1024
@@ -133,6 +134,88 @@ def check_pattern_image(path, seed, gens, offset=0):
     return bad
 
 
+TRIMMED = 0xFFFFFFFF
+
+
+class BlkSchedule:
+    """Recomputes blktest's schedule (tests/guest/blktest.c, plan_epoch)."""
+
+    def __init__(self, seed, size, sector, ios, max_sectors, trims):
+        self.seed, self.sector, self.ios, self.trims = seed, sector, ios, trims
+        self.nsectors = size // sector
+        self.su = sector // 512
+        self.nunits = size // 512
+        self.max_sectors = min(max_sectors, self.nsectors)
+
+    def epoch(self, e):
+        """Returns (writes, trims): lists of (start_sector, count)."""
+        r = Rng(self.seed, 1000 + e)
+        busy = np.zeros(self.nsectors, dtype=bool)
+        writes, trims = [], []
+        for _ in range(self.ios):
+            count = min(1 + r.next() % self.max_sectors, self.nsectors)
+            start = r.next() % (self.nsectors - count + 1)
+            if busy[start:start + count].any():
+                continue
+            busy[start:start + count] = True
+            writes.append((start, count))
+        for _ in range(self.trims):
+            count = min(1 + r.next() % (self.max_sectors * 4), self.nsectors)
+            start = r.next() % (self.nsectors - count + 1)
+            if busy[start:start + count].any():
+                continue
+            busy[start:start + count] = True
+            trims.append((start, count))
+        return writes, trims
+
+    def replay(self, epochs):
+        """Generation of every unit after the given number of completed epochs."""
+        gens = np.zeros(self.nunits, dtype=np.uint64)
+        for e in range(1, epochs + 1):
+            writes, trims = self.epoch(e)
+            for s, c in writes:
+                gens[s * self.su:(s + c) * self.su] = e
+            for s, c in trims:
+                gens[s * self.su:(s + c) * self.su] = TRIMMED
+        return gens
+
+    def check_after_crash(self, image, acked, offset=0):
+        """A decrypted payload after a power cut during epoch acked+1: every unit must hold its
+        generation as of epoch `acked`, or acked+1 if that epoch wrote it (trimmed units: anything).
+        Returns a list of problems."""
+        gens = self.replay(acked)
+        writes, trims = self.epoch(acked + 1)
+        alt = np.full(self.nunits, np.iinfo(np.uint64).max, dtype=np.uint64)
+        for s, c in writes:
+            alt[s * self.su:(s + c) * self.su] = acked + 1
+        for s, c in trims:
+            gens[s * self.su:(s + c) * self.su] = TRIMMED
+        problems = []
+        new_units = 0
+        with open(image, "rb") as f:
+            f.seek(offset)
+            step = 8192
+            for u in range(0, self.nunits, step):
+                k = min(step, self.nunits - u)
+                got = np.frombuffer(f.read(k * 512), dtype=np.uint8).reshape(k, 512)
+                g = gens[u:u + k]
+                a = block_pattern(self.seed, u, np.where(g == TRIMMED, 0, g))
+                ok = (got == np.frombuffer(a, dtype=np.uint8).reshape(k, 512)).all(axis=1) | (g == TRIMMED)
+                bad = np.nonzero(~ok)[0]
+                if len(bad):
+                    al = alt[u:u + k]
+                    b = block_pattern(self.seed, u, np.where(al == np.iinfo(np.uint64).max, 0, al))
+                    ok2 = (got == np.frombuffer(b, dtype=np.uint8).reshape(k, 512)).all(axis=1) & (al != np.iinfo(np.uint64).max)
+                    new_units += int(ok2.sum())
+                    for d in np.nonzero(~ok & ~ok2)[0]:
+                        if len(problems) < 30:
+                            problems.append(f"unit {u + d}: neither generation {int(g[d])} nor an in-flight write")
+                        else:
+                            problems.append("...")
+                            return problems
+        return problems
+
+
 def parse_gen_map(text):
     """blktest's final state: lines "start count gen" (run-length encoded)."""
     runs = []
@@ -210,6 +293,103 @@ def compare_trees(expected, got, ignore=()):
         if k not in expected and not any(k.startswith(i) for i in ignore):
             problems.append(f"unexpected: {k}")
     return problems
+
+
+# ---- fsx journal mode (must match tests/guest/fsx.c) ----
+
+def journal_size(seed, k):
+    return 1 + gen_u64(seed, 2000000 + k) % ((3 << 20) if k % 7 == 0 else (200 << 10))
+
+
+def journal_schedule(k):
+    """The operations fsx journal performs for step k, in order."""
+    ops = [("F", k)]
+    if k % 3 == 2 and k >= 3:
+        ops.append(("O", k))
+    if k % 5 == 4:
+        ops.append(("R", k))
+    if k % 13 == 12:
+        ops.append(("T", k))
+    if k % 11 == 10:
+        ops.append(("D", k))
+    return ops
+
+
+def journal_expected(seed, ack_text):
+    """Replays the acknowledged operations of an fsx journal run.
+
+    Returns (files, uncertain, config_allowed, last):
+      files: {name: sha256} that must be present with exactly that content
+      uncertain: names the in-flight (unacknowledged) operation may have touched
+      config_allowed: acceptable sha256 values of config.dat (None: may be missing)
+      last: number of acknowledged operations
+    Files of the journal that are neither in files nor uncertain must not exist."""
+    acks = []
+    for line in ack_text.split("\r\n")[:-1]:  # a line without its terminator wasn't completely written
+        p = line.split()
+        if len(p) == 2 and p[0] in ("F", "O", "R", "T", "D"):
+            acks.append((p[0], int(p[1])))
+
+    expected = [op for k in range(0, (acks[-1][1] + 2) if acks else 1) for op in journal_schedule(k)]
+    if acks != expected[:len(acks)]:
+        raise RuntimeError(f"ack log doesn't follow the schedule: {acks[:5]}... vs {expected[:5]}...")
+    nxt = expected[len(acks)] if len(acks) < len(expected) else None
+
+    files = {}
+    config = None
+    name = lambda k: f"f{k:06d}.bin"
+
+    for op, k in acks:
+        if op == "F":
+            files[name(k)] = bytearray(gen_bytes(seed, 1000000 + k, journal_size(seed, k)))
+        elif op == "O":
+            t = k - 3
+            tsize = journal_size(seed, t)
+            off = gen_u64(seed, 3000000 + k) % tsize
+            ln = 1 + gen_u64(seed, 3000000 + k + 500000) % 70000
+            if off + ln > tsize:
+                ln = tsize - off
+            cur = files.get(name(t))
+            if cur is not None and off < len(cur):
+                ln = min(ln, len(cur) - off)
+                cur[off:off + ln] = gen_bytes(seed, 3000000 + k + 900000, ln)
+        elif op == "R":
+            config = gen_bytes(seed, 4000000 + k, 100000 + k)
+        elif op == "T":
+            cur = files.get(name(k - 6))
+            if cur is not None:
+                del cur[len(cur) // 2:]
+        elif op == "D":
+            files.pop(name(k - 10), None)
+
+    uncertain = set()
+    config_allowed = {hashlib.sha256(config).hexdigest() if config is not None else None}
+    if nxt:
+        op, k = nxt
+        uncertain.add({"F": name(k), "O": name(k - 3), "T": name(k - 6), "D": name(k - 10)}.get(op, "config.dat"))
+        if op == "R":
+            config_allowed.add(hashlib.sha256(gen_bytes(seed, 4000000 + k, 100000 + k)).hexdigest())
+            uncertain.add("config.tmp")
+    uncertain.add("config.tmp")  # a leftover temporary file is fine
+
+    return ({n: hashlib.sha256(bytes(d)).hexdigest() for n, d in files.items() if n not in uncertain},
+            uncertain, config_allowed, len(acks))
+
+
+def journal_check(seed, ack_text, got):
+    """got: {name: sha256} of the journal directory. Returns a list of problems."""
+    files, uncertain, config_allowed, n = journal_expected(seed, ack_text)
+    problems = []
+    for nm, h in files.items():
+        if got.get(nm) != h:
+            problems.append(f"{nm}: {'missing' if nm not in got else 'wrong content'} (acknowledged as durable)")
+    if got.get("config.dat") not in config_allowed:
+        problems.append(f"config.dat is neither the last acknowledged version nor the one being written "
+                        f"({'missing' if 'config.dat' not in got else 'torn or stale'})")
+    for nm in got:
+        if nm not in files and nm not in uncertain and nm != "config.dat":
+            problems.append(f"{nm}: exists but shouldn't (deleted, or never acknowledged)")
+    return problems, n
 
 
 # ---------------------------------------------------------------------------
@@ -851,6 +1031,23 @@ class VM:
         cdb = r"C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe"
         code, out, _ = self.ps(f"& '{cdb}' -z '{path}' -c '!analyze -v; q' 2>&1 | Select-Object -Last 120", timeout=900)
         return out
+
+    def deploy(self):
+        """Copies the current build into the guest and (re)installs the driver."""
+        files = [os.path.join(d, f) for d in (DIST, TOOLS) for f in sorted(os.listdir(d)) if f.endswith((".exe", ".sys"))]
+        self.push(files)
+        self.winluks("close --all --force", timeout=120)
+        self.winluks("uninstall", timeout=120)
+        rc, out = self.winluks("install", timeout=120)
+        if rc != 0 or "self-test passed" not in out:
+            raise RuntimeError(f"driver install failed: {out}")
+        return out
+
+    def volume_number(self, out):
+        m = re.search(r"\(volume (\d+)", out)
+        if not m:
+            raise RuntimeError(f"no volume number in: {out}")
+        return int(m.group(1))
 
     def driver_log(self):
         rc, out = self.winluks("log", timeout=60)
