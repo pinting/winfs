@@ -776,6 +776,58 @@ def qmp(name, **args):
 
 
 # ---------------------------------------------------------------------------
+# A disk with a volatile write cache (tests/nbd_cache_server.py)
+# ---------------------------------------------------------------------------
+
+class CacheDisk:
+    def __init__(self, ident, image, atom=4096):
+        self.ident, self.image = ident, image
+        os.makedirs(WORK, exist_ok=True)
+        self.sock = os.path.join(WORK, f"nbd_{ident}.sock")
+        self.ctl_sock = os.path.join(WORK, f"nbd_{ident}.ctl")
+        for f in (self.sock, self.ctl_sock):
+            if os.path.exists(f):
+                os.unlink(f)
+        self.proc = subprocess.Popen(["/usr/bin/python3", os.path.join(ROOT, "tests", "nbd_cache_server.py"), image, self.sock,
+                                      self.ctl_sock, "--atom", str(atom)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        deadline = time.time() + 10
+        while not (os.path.exists(self.sock) and os.path.exists(self.ctl_sock)):
+            if time.time() > deadline or self.proc.poll() is not None:
+                raise RuntimeError(f"NBD server didn't start: {self.proc.stderr.read().decode(errors='replace')}")
+            time.sleep(0.05)
+
+    def ctl(self, line):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(600)
+        s.connect(self.ctl_sock)
+        try:
+            s.sendall((line + "\n").encode())
+            resp = s.makefile("r").readline().strip()
+        finally:
+            s.close()
+        if resp.startswith("ERR"):
+            raise RuntimeError(f"NBD control {line}: {resp}")
+        return json.loads(resp) if resp.startswith("{") else resp
+
+    def stats(self):
+        return self.ctl("STATS")
+
+    def crash(self, seed, p=0.5):
+        return self.ctl(f"CRASH {seed} {p}")
+
+    def stop(self):
+        if self.proc.poll() is None:
+            try:
+                self.ctl("QUIT")
+            except Exception:
+                pass
+            try:
+                self.proc.wait(10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+
+
+# ---------------------------------------------------------------------------
 # The VM
 # ---------------------------------------------------------------------------
 
@@ -832,6 +884,27 @@ class VM:
         if not self.wait(timeout):
             raise RuntimeError("VM didn't come back after a reboot")
 
+    def power_cut(self, cache_disks=(), seed=0, p=0.5, timeout=900):
+        """Stops the guest, makes the volatile-cache disks lose (some of) their unflushed
+        writes, presses reset and waits for Windows to come back. Returns the crash summaries."""
+        # The cut happens while the guest runs: QEMU flushes every disk when the VM stops.
+        # From the crash on, the cache disks fail every request (they are off), so nothing
+        # written later can be acknowledged by the guest.
+        res = [cd.crash(seed + i, p) for i, cd in enumerate(cache_disks)]
+        q = QMP()
+        try:
+            q.cmd("stop")
+            q.cmd("system_reset")
+            for cd in cache_disks:
+                cd.ctl("POWERON")
+            q.cmd("cont")
+        finally:
+            q.close()
+        time.sleep(15)
+        if not self.wait(timeout):
+            raise RuntimeError("VM didn't come back after the power cut")
+        return res
+
     def hard_reset(self, timeout=900):
         """Presses reset: no flush, no shutdown (a power cut for the guest)."""
         qmp("system_reset")
@@ -885,6 +958,36 @@ class VM:
         if check and rc != 0:
             raise RuntimeError(f"winluks {args} failed ({rc}):\n{out}\n{err}")
         return rc, out
+
+    def spawn(self, cmdline):
+        """Starts a guest process that outlives the WinRM shell (WinRM kills its own children
+        when the shell closes); returns its PID."""
+        esc = cmdline.replace("'", "''")
+        code, out, err = self.ps(f"$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{CommandLine='{esc}'}}\n"
+                                 "Write-Output (\"PID=\" + $r.ProcessId + \" RV=\" + $r.ReturnValue)", timeout=60)
+        m = re.search(r"PID=(\d+) RV=0", out)
+        if not m:
+            raise RuntimeError(f"spawning {cmdline} failed: {out} {err}")
+        return int(m.group(1))
+
+    def kill(self, pid):
+        self.ps(f"Stop-Process -Id {pid} -Force -ErrorAction SilentlyContinue", timeout=60)
+
+    def alive(self, pid):
+        code, out, _ = self.ps(f"if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ 'ALIVE' }}", timeout=60)
+        return "ALIVE" in out
+
+    def hold_open(self, path, seconds=3600, mode="ReadWrite"):
+        """A process holding a file open (FileShare.ReadWrite); returns its PID."""
+        pid = self.spawn(f"powershell -NoProfile -WindowStyle Hidden -Command \"$f=[IO.File]::Open('{path}','OpenOrCreate','{mode}','ReadWrite'); "
+                         f"Start-Sleep {seconds}\"")
+        for _ in range(30):
+            code, out, _ = self.ps(f"(Get-Process -Id {pid} -ErrorAction SilentlyContinue).HandleCount", timeout=60)
+            if out.strip().isdigit():
+                time.sleep(2)  # give it time to open the file
+                return pid
+            time.sleep(1)
+        raise RuntimeError("holder process didn't start")
 
     # ---- file transfer (HTTP from the QEMU user-net host address 10.0.2.2) ----
 
@@ -948,14 +1051,19 @@ class VM:
 
     # ---- disks (USB storage, hot-pluggable) ----
 
-    def attach(self, ident, image, sector=512, phys=None, removable=False, readonly=False, serial=None):
-        """Hot-plugs an image as a USB disk."""
+    def attach(self, ident, image, sector=512, phys=None, removable=False, readonly=False, serial=None, nbd=None):
+        """Hot-plugs an image as a USB disk; nbd: a CacheDisk to use instead of the image file."""
         q = QMP()
         try:
+            if nbd:
+                f = {"driver": "nbd", "server": {"type": "unix", "path": nbd.sock}, "export": "disk"}
+            else:
+                f = {"driver": "file", "filename": image, "aio": "threads"}
             q.cmd("blockdev-add", **{"driver": "raw", "node-name": "n" + ident, "read-only": readonly, "discard": "unmap",
-                                      "file": {"driver": "file", "filename": image, "aio": "threads"}, "cache": {"direct": False}})
+                                      "file": f, "cache": {"direct": False}})
             q.cmd("device_add", driver="usb-storage", id="d" + ident, drive="n" + ident, bus="xhci.0", removable=removable,
-                  serial=serial or ("WL" + ident.upper())[:20], logical_block_size=sector, physical_block_size=phys or sector)
+                  serial=serial or ("WL" + ident.upper())[:20], logical_block_size=sector, physical_block_size=phys or sector,
+                  **({"write-cache": "on"} if nbd else {}))
         finally:
             q.close()
         self.usb[ident] = image
@@ -1010,6 +1118,24 @@ class VM:
                 return int(out)
             time.sleep(2)
         raise RuntimeError(f"disk {serial} didn't appear in the guest")
+
+    def enable_write_cache(self, serial):
+        """Windows turns the device write cache off on USB disks ("quick removal"). This sets
+        the "better performance" policy for the disk and restarts it, so writes really sit in
+        the (CacheDisk) cache until flushed."""
+        code, out, err = self.ps(
+            f"$d = Get-PnpDevice -Class DiskDrive -PresentOnly | Where-Object {{ $_.InstanceId -like '*{serial}*' }} | Select-Object -First 1\n"
+            "if (-not $d) { throw 'disk not found' }\n"
+            "$k = 'HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\' + $d.InstanceId + '\\Device Parameters\\Disk'\n"
+            "New-Item -Path $k -Force | Out-Null\n"
+            "Set-ItemProperty -Path $k -Name UserWriteCacheSetting -Value 1 -Type DWord\n"
+            "Set-ItemProperty -Path $k -Name CacheIsPowerProtected -Value 0 -Type DWord\n"
+            "pnputil /restart-device \"$($d.InstanceId)\" | Out-Null\n"
+            "Start-Sleep 3\n"
+            f"Get-PhysicalDisk | Where-Object SerialNumber -like '*{serial}*' | Get-StorageAdvancedProperty | "
+            "ForEach-Object { 'CACHE=' + $_.IsDeviceCacheEnabled }", timeout=120)
+        if "CACHE=True" not in out:
+            raise RuntimeError(f"couldn't enable the write cache on {serial}: {out} {err}")
 
     def wait_disk_gone(self, serial, timeout=60):
         deadline = time.time() + timeout

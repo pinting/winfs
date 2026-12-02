@@ -21,6 +21,10 @@
  *   blktest verify <device> <seed> <map_in>
  *       Checks the whole device against a map.
  *
+ *   blktest edge <device>
+ *       Bounds and alignment: the last sector is readable and writable; I/O past the end, across
+ *       the end, at an offset or with a length that isn't a multiple of the sector size fails.
+ *
  *   blktest info <device>
  *       Prints the size and sector size.
  *
@@ -533,6 +537,8 @@ static int do_run(int argc, wchar_t** argv) {
     }
 
     for (uint32_t e = 1; e <= epochs; e++) {
+        LONG failures_before = failures;
+
         cur_epoch = e;
         plan_len = plan_epoch(e, ios, max_sectors, trims, trim_list, &ntrims);
         plan_next = 0;
@@ -548,11 +554,17 @@ static int do_run(int argc, wchar_t** argv) {
 
         do_trims(trim_list, ntrims);
 
-        if (flush) {
+        if (flush)
             flush_device();
-            if (ackh)
-                ack(ackh, e);
+
+        // an epoch with any error is never acknowledged, and nothing after it is attempted
+        if (failures != failures_before) {
+            report("EPOCH %u FAILED: stopping\n", e);
+            break;
         }
+
+        if (flush && ackh)
+            ack(ackh, e);
 
         if (e % 10 == 0 || e == epochs)
             report("EPOCH %u done: %ld writes, %ld trims, %lld MiB written, %lld MiB verified (%lld reads), %llu s\n", e, plan_len,
@@ -577,6 +589,62 @@ static int do_run(int argc, wchar_t** argv) {
 
     printf("BLKTEST_%s failures=%ld\n", failures ? "BAD" : "OK", failures);
     return failures ? 1 : 0;
+}
+
+static int edge_expect(const char* what, bool write, uint64_t off, DWORD len, uint8_t* buf, HANDLE ev, bool should_work) {
+    OVERLAPPED ov;
+    DWORD done = 0;
+    BOOL ok;
+
+    memset(&ov, 0, sizeof(ov));
+    ov.Offset = (DWORD)off;
+    ov.OffsetHigh = (DWORD)(off >> 32);
+    ov.hEvent = ev;
+
+    ok = write ? WriteFile(dev, buf, len, NULL, &ov) : ReadFile(dev, buf, len, NULL, &ov);
+    if (ok || GetLastError() == ERROR_IO_PENDING)
+        ok = GetOverlappedResult(dev, &ov, &done, TRUE) && done == len;
+
+    printf("%-40s %s (error %lu, %lu bytes)%s\n", what, ok ? "worked" : "failed", ok ? 0 : GetLastError(), done,
+           (bool)ok == should_work ? "" : "  <-- WRONG");
+
+    return (bool)ok == should_work ? 0 : 1;
+}
+
+static int do_edge(const wchar_t* path) {
+    uint8_t* buf = VirtualAlloc(NULL, 1 << 20, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    uint8_t* save = VirtualAlloc(NULL, 1 << 20, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    uint64_t last;
+    int bad = 0;
+
+    open_device(path);
+    last = dev_size - sector_size;
+    printf("INFO %llu bytes, %lu-byte sectors\n", (unsigned long long)dev_size, sector_size);
+
+    bad += edge_expect("read last sector", false, last, sector_size, save, ev, true);
+    memset(buf, 0xa5, sector_size);
+    bad += edge_expect("write last sector", true, last, sector_size, buf, ev, true);
+    bad += edge_expect("read it back", false, last, sector_size, buf + sector_size, ev, true);
+    if (memcmp(buf, buf + sector_size, sector_size)) {
+        printf("last sector read back differs  <-- WRONG\n");
+        bad++;
+    }
+    bad += edge_expect("restore last sector", true, last, sector_size, save, ev, true);
+    bad += edge_expect("read at the end", false, dev_size, sector_size, buf, ev, false);
+    bad += edge_expect("write at the end", true, dev_size, sector_size, buf, ev, false);
+    bad += edge_expect("read across the end", false, last, 2 * sector_size, buf, ev, false);
+    bad += edge_expect("write across the end", true, last, 2 * sector_size, buf, ev, false);
+    bad += edge_expect("read far beyond the end", false, dev_size + (1ULL << 30), sector_size, buf, ev, false);
+    if (sector_size > UNIT) {
+        bad += edge_expect("read at a 512-byte offset", false, UNIT, sector_size, buf, ev, false);
+        bad += edge_expect("read 512 bytes", false, 0, UNIT, buf, ev, false);
+        bad += edge_expect("write 512 bytes", true, 0, UNIT, buf, ev, false);
+    }
+    bad += edge_expect("read 1 MiB at 0", false, 0, 1 << 20, buf, ev, true);
+
+    printf("BLKTEST_%s failures=%d\n", bad ? "BAD" : "OK", bad);
+    return bad ? 1 : 0;
 }
 
 int wmain(int argc, wchar_t** argv) {
@@ -611,6 +679,9 @@ int wmain(int argc, wchar_t** argv) {
         printf("BLKTEST_%s failures=%ld\n", failures ? "BAD" : "OK", failures);
         return failures ? 1 : 0;
     }
+
+    if (argc == 3 && !wcscmp(argv[1], L"edge"))
+        return do_edge(argv[2]);
 
     if (argc == 3 && !wcscmp(argv[1], L"info")) {
         open_device(argv[2]);

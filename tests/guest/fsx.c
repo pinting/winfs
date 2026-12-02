@@ -23,6 +23,10 @@
  *   fsx verifyfill <dir> <seed>
  *       Re-checks the files written by fill (after a remount).
  *
+ *   fsx pagefile <path> <MiB>
+ *       Tries to create a paging file there (NtCreatePagingFile). Prints PAGEFILE_CREATED or
+ *       PAGEFILE_REFUSED <NTSTATUS>; exit 0 if refused.
+ *
  *   fsx hog <MiB> <seconds>
  *       Commits and touches that much memory and holds it.
  *
@@ -679,6 +683,51 @@ static int do_hog(unsigned long mib, DWORD seconds) {
     return 0;
 }
 
+/* ---- pagefile ---- */
+
+typedef struct {
+    USHORT Length, MaximumLength;
+    PWSTR Buffer;
+} ustr_t;
+
+typedef LONG (NTAPI *nt_create_paging_file)(ustr_t*, LARGE_INTEGER*, LARGE_INTEGER*, ULONG);
+
+static int do_pagefile(const wchar_t* path, unsigned long mib) {
+    HANDLE token;
+    TOKEN_PRIVILEGES tp;
+    wchar_t nt[MAX_PATH + 8];
+    ustr_t us;
+    LARGE_INTEGER mn, mx;
+    nt_create_paging_file fn = (nt_create_paging_file)(void*)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreatePagingFile");
+    LONG st;
+
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &token))
+        die("OpenProcessToken");
+    tp.PrivilegeCount = 1;
+    tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    if (!LookupPrivilegeValueW(NULL, L"SeCreatePagefilePrivilege", &tp.Privileges[0].Luid) ||
+        !AdjustTokenPrivileges(token, FALSE, &tp, sizeof(tp), NULL, NULL) || GetLastError() != ERROR_SUCCESS)
+        die("SeCreatePagefilePrivilege");
+    CloseHandle(token);
+
+    _snwprintf(nt, MAX_PATH + 8, L"\\??\\%ls", path);
+    nt[MAX_PATH + 7] = 0;
+    us.Buffer = nt;
+    us.Length = (USHORT)(wcslen(nt) * sizeof(wchar_t));
+    us.MaximumLength = us.Length + sizeof(wchar_t);
+    mn.QuadPart = (LONGLONG)mib << 20;
+    mx.QuadPart = (LONGLONG)mib << 20;
+
+    st = fn(&us, &mn, &mx, 0);
+    if (st >= 0) {
+        printf("PAGEFILE_CREATED\n");
+        return 1;
+    }
+
+    printf("PAGEFILE_REFUSED %08lx\n", (unsigned long)st);
+    return 0;
+}
+
 int wmain(int argc, wchar_t** argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
 
@@ -690,6 +739,8 @@ int wmain(int argc, wchar_t** argv) {
         return do_fill(argv[2], _wcstoui64(argv[3], NULL, 10), false);
     if (argc == 4 && !wcscmp(argv[1], L"verifyfill"))
         return do_fill(argv[2], _wcstoui64(argv[3], NULL, 10), true);
+    if (argc == 4 && !wcscmp(argv[1], L"pagefile"))
+        return do_pagefile(argv[2], wcstoul(argv[3], NULL, 10));
     if (argc == 4 && !wcscmp(argv[1], L"hog"))
         return do_hog(wcstoul(argv[2], NULL, 10), wcstoul(argv[3], NULL, 10));
 
