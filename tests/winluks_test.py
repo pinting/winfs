@@ -98,6 +98,13 @@ class Ctx:
         """The header area must be byte-for-byte unchanged when the test ends."""
         self.protected.append((desc, image, offset, length, region_sha256(image, offset, length)))
 
+    def done_with(self, path):
+        """Checks the header of a protected image, then deletes the image."""
+        for e in [e for e in self.protected if e[1] == path]:
+            self.protected.remove(e)
+            expect(region_sha256(path, e[2], e[3]) == e[4], f"LUKS header changed: {e[0]}")
+        os.unlink(path)
+
     # ---- guest ----
 
     def attach(self, ident, image, **kw):
@@ -497,7 +504,7 @@ def t3(ctx):
             copy_region(img, base, c.path, 0, c.total_size)
         # edge wrote and restored the last sector: content is unchanged
         host_verify_blk(c, seed, payload, sector, ios, max_sectors, 0, epochs, map_text)
-        os.unlink(c.path)
+        ctx.done_with(c.path)
         if img != c.path:
             os.unlink(img)
 
@@ -562,7 +569,7 @@ def t5(ctx):
             host_verify_ntfs(c, exp)
         else:
             host_verify_exfat(c, exp)
-        os.unlink(c.path)
+        ctx.done_with(c.path)
 
 
 # ---------------------------------------------------------------------------
@@ -603,7 +610,7 @@ def t6(ctx):
             e.close()
         os.unlink(out)
         expect(got.get("fsx.bin") == model_hash, f"{fs}: fsx.bin decrypted on the host differs from the model")
-        os.unlink(c.path)
+        ctx.done_with(c.path)
 
 
 # ---------------------------------------------------------------------------

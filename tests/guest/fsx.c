@@ -232,6 +232,7 @@ static int do_fsx(const wchar_t* path, uint64_t seed, unsigned long ops, uint64_
     uint8_t* model = calloc(1, (size_t)maxsize + ALIGN);
     uint8_t* buf = VirtualAlloc(NULL, (size_t)maxsize + 2 * ALIGN, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     uint64_t size = 0;
+    bool zero_fsctl = true;
     rng_t r;
     unsigned long i;
     HANDLE mo;
@@ -372,9 +373,16 @@ static int do_fsx(const wchar_t* path, uint64_t seed, unsigned long ops, uint64_
                 len = 1 + rng_next(&r) % (size - off);
                 z.FileOffset.QuadPart = (LONGLONG)off;
                 z.BeyondFinalZero.QuadPart = (LONGLONG)(off + len);
-                if (!DeviceIoControl(hb, FSCTL_SET_ZERO_DATA, &z, sizeof(z), NULL, 0, &ret, NULL))
-                    die("FSCTL_SET_ZERO_DATA");
                 memset(model + off, 0, (size_t)len);
+                if (zero_fsctl && !DeviceIoControl(hb, FSCTL_SET_ZERO_DATA, &z, sizeof(z), NULL, 0, &ret, NULL)) {
+                    if (GetLastError() != ERROR_INVALID_FUNCTION)
+                        die("FSCTL_SET_ZERO_DATA");
+                    /* not implemented by this file system (exFAT, FAT): zero by writing */
+                    printf("FSCTL_SET_ZERO_DATA not supported; zeroing by writes\n");
+                    zero_fsctl = false;
+                }
+                if (!zero_fsctl)
+                    pwrite_all(hb, off, model + off, (size_t)len, "zero write");
                 break;
             }
         }
