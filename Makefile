@@ -5,7 +5,7 @@
 # make start    start the VM (QEMU and swtpm in the background)
 # make stop     shut it down
 # make build    the driver (luks/), the guest tools and the test runner
-# make check    host tests
+# make check    host tests (FUZZ_SECONDS per fuzz target)
 # make test     integration tests in the VM (TEST_FLAGS)
 # make clean    remove the build outputs
 
@@ -19,6 +19,7 @@ SHELL := bash
 
 ISO ?= $(CURDIR)/windows.iso
 TEST_FLAGS ?=
+FUZZ_SECONDS ?= 20
 
 VM := $(CURDIR)/vm
 WLVM := $(CURDIR)/build/wlvm
@@ -89,6 +90,7 @@ $(GO_TOOLS) &: $(shell find tests -name '*.go') tests/go.mod
 check:
 	WORK=$(CURDIR)/build/host_tests bash tests/unit/run_host_tests.sh
 	(cd tests && go test ./...)
+	FUZZ_OUT=$(CURDIR)/build/fuzz bash tests/fuzz/run_fuzz.sh $(FUZZ_SECONDS) $(CURDIR)/build/host_tests/images
 
 test: build $(VM)/.setup_done
 	build/wltest run $(TEST_FLAGS)

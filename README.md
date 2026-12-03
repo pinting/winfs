@@ -28,7 +28,8 @@ describes the environment and every test.
 git clone --recursive git@github.com:pinting/winvol.git && cd winvol
 sudo apt-get install -y qemu-system-x86 qemu-utils ovmf swtpm swtpm-tools xorriso \
   gcc-mingw-w64-x86-64 cmake ninja-build osslsigncode openssl cryptsetup ntfs-3g exfatprogs \
-  dosfstools fdisk gdisk 7zip msitools golang-go
+  dosfstools fdisk gdisk 7zip msitools golang-go \
+  clang libclang-rt-dev
 make setup      # installs Windows from ./windows.iso (ISO=...) into vm/; FORCE=1 reinstalls
 ```
 
@@ -37,7 +38,8 @@ make setup      # installs Windows from ./windows.iso (ISO=...) into vm/; FORCE=
 ```bash
 make build      # luks/dist: the driver and its CLI; build/guest: the guest tools;
                 # build/wltest, build/wlvm
-make check      # host tests: the C unit tests and the harness' own
+make check      # host tests: the C unit tests, the harness' own, a short fuzzing run
+make check FUZZ_SECONDS=1800                                 # fuzz longer
 make test       # the integration tests in the VM: the LUKS layer and NTFS on WinLUKS
 make test TEST_FLAGS="--layer luks"                          # the LUKS layer only
 make test TEST_FLAGS="--layer fs --fs exfat --stack plain"   # exFAT on a plain disk

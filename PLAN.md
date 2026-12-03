@@ -48,6 +48,7 @@ keys, screenshots, the host audit.
 | guest test tools | `tests/guest/` | `blktest.exe` (raw block patterns and a model log), `fsx.exe` (file exerciser, durability journal, fill, memory hog), `ejector.exe` (CM safe-removal request). Not shipped. |
 | unit tests | `tests/unit/` | Crypto KATs, header parsing against about 50 cryptsetup-made headers, the detached-header device check, ASan/UBSan. |
 | integration suite | `tests/` (Go: `cmd/wltest`, `internal/`, `suites/`) | End-to-end suite in the VM (§4). |
+| fuzzing | `tests/fuzz/` | libFuzzer targets (ASan + UBSan) for what libluks reads from untrusted disks: the JSON parser, header parsing, unlocking with capped costs; seeded with the unit tests' images. |
 | third-party suites | `tests/thirdparty/` | Fetch scripts for IfsTest and DiskIO (HLK), winfsp-tests, winfstest and WinFsp's fsx, each file pinned by hash, downloaded into `build/` on first use. Nothing third-party is committed. |
 
 ## 4. Test plan
