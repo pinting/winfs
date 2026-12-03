@@ -1059,6 +1059,10 @@ def t13(ctx):
     vm = ctx.vm
     user, upw = "wltest", "WlTest-12345!"
     vm.ps(f"net user {user} '{upw}' /add /y 2>&1 | Out-Null; net localgroup 'Remote Management Users' {user} /add 2>&1 | Out-Null", timeout=120)
+    # WinRM's root SDDL in this VM only admits administrators: let Remote Management Users in, as Enable-PSRemoting does
+    vm.ps("$s = (Get-Item WSMan:\\localhost\\Service\\RootSDDL).Value; "
+          "if ($s -notmatch ';;;RM\\)') { Set-Item WSMan:\\localhost\\Service\\RootSDDL -Value ($s -replace 'S:P', '(A;;GXGR;;;RM)S:P') -Force }",
+          timeout=120)
     c = ctx.container("t13", luks2(), 128 * MiB)
     ctx.protect("t13", c.path)
     n = ctx.attach("t13", c.path)
@@ -1247,23 +1251,40 @@ def t17(ctx):
     ctx.close(f"{letter}:")
 
 
-@test("T18", "desktop: closing from the user's session while Explorer shows the drive (Explorer lets go on the remove-pending broadcast)")
+@test("T18", "desktop: closing while Explorer shows the drive (Explorer lets go when the volume is locked)")
 def t18(ctx):
     vm = ctx.vm
     c = ctx.ntfs_container("t18", luks2(), 64 * MiB, {"shown.txt": b"explorer\r\n"})
     ctx.protect("t18", c.path)
     n = ctx.attach("t18", c.path)
     letter = ctx.letter()
-    ctx.open(f"disk{n}", PW, f"--letter {letter}")
-    vm.run_interactive(f"explorer.exe {letter}:\\", wait=False)
-    time.sleep(8)
-    rc, out = vm.winluks(f"close {letter}:")        # from session 0: Explorer gets no broadcast
-    log(f"close from a service session while Explorer shows the drive: exit code {rc}")
-    if rc == 0:
-        log("Explorer held no handle; reopening to test the desktop close anyway")
+
+    def explorer_on_drive(folder):
+        # (a new folder each time: Explorer only reactivates a window already showing the same path)
         ctx.open(f"disk{n}", PW, f"--letter {letter}")
-        vm.run_interactive(f"explorer.exe {letter}:\\", wait=False)
-        time.sleep(8)
+        vm.ps(f"New-Item -ItemType Directory {letter}:\\{folder} -Force | Out-Null", timeout=60)
+        vm.run_interactive(f"explorer.exe {letter}:\\{folder}", wait=False)
+        held = 0
+        for _ in range(10):
+            time.sleep(3)
+            code, out, _ = vm.ps(f"& {GUEST_DIR}\\fsx.exe handles explorer.exe {letter}:", timeout=120)
+            m = re.search(r"HANDLES (\d+)", out)
+            held = int(m.group(1)) if m else 0
+            if held:
+                break
+        expect(held > 0, f"Explorer holds no handle on {letter}: (the test would prove nothing):\n{out}")
+        log(f"Explorer holds {held} handle(s) on {letter}:")
+
+    # from session 0 the remove-pending broadcast doesn't reach Explorer: only the file
+    # system's lock notification (through our target device relation) can make it let go
+    explorer_on_drive("service")
+    rc, out = vm.winluks(f"close {letter}:")
+    expect(rc == 0, f"closing from a service session with Explorer on the drive failed (exit code {rc}):\n{out}")
+    code, out, _ = vm.ps(f"& {GUEST_DIR}\\fsx.exe handles explorer.exe {letter}:", timeout=120)
+    expect("HANDLES 0" in out, f"Explorer still holds handles on the closed drive:\n{out}")
+
+    # from the user's desktop
+    explorer_on_drive("desktop")
     rc = vm.run_interactive(f"{GUEST_DIR}\\winluks.exe close {letter}: > {GUEST_DIR}\\t18_close.txt 2>&1")
     out = ctx.guest_text(f"{GUEST_DIR}\\t18_close.txt")
     expect(rc == 0, f"closing from the desktop with Explorer on the drive failed (exit code {rc}):\n{out}")

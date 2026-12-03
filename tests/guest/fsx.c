@@ -30,6 +30,10 @@
  *   fsx hog <MiB> <seconds>
  *       Commits and touches that much memory and holds it.
  *
+ *   fsx handles <process.exe> <X:>
+ *       Counts the file handles processes with that image name hold on files of drive X:.
+ *       Prints "HANDLES <n>" and the paths. Needs SeDebugPrivilege (administrators).
+ *
  * Exit code 0 means success; anything else is a failure, explained on stdout.
  * The content generator must stay in sync with winluks_testlib.gen_bytes().
  */
@@ -43,6 +47,7 @@
 #include <stdbool.h>
 #include <winternl.h>
 #include <string.h>
+#include <tlhelp32.h>
 
 /* ---- deterministic content (xorshift64*) ---- */
 
@@ -736,6 +741,138 @@ static int do_pagefile(const wchar_t* path, unsigned long mib) {
     return 0;
 }
 
+typedef struct {
+    PVOID Object;
+    ULONG_PTR UniqueProcessId;
+    ULONG_PTR HandleValue;
+    ULONG GrantedAccess;
+    USHORT CreatorBackTraceIndex;
+    USHORT ObjectTypeIndex;
+    ULONG HandleAttributes;
+    ULONG Reserved;
+} handle_entry_ex;
+
+typedef struct {
+    ULONG_PTR NumberOfHandles;
+    ULONG_PTR Reserved;
+    handle_entry_ex Handles[1];
+} handle_info_ex;
+
+typedef LONG (NTAPI *nt_query_system_information)(ULONG, PVOID, ULONG, PULONG);
+
+typedef struct {
+    HANDLE h;
+    wchar_t path[1024];
+    DWORD len;
+} path_query;
+
+// GetFinalPathNameByHandle can block on some handles (synchronous pipes): ask in a thread
+static DWORD WINAPI path_thread(LPVOID p) {
+    path_query* q = p;
+
+    q->len = GetFileType(q->h) == FILE_TYPE_DISK ? GetFinalPathNameByHandleW(q->h, q->path, 1024, VOLUME_NAME_DOS) : 0;
+    return 0;
+}
+
+static int do_handles(const wchar_t* image, const wchar_t* drive) {
+    nt_query_system_information fn =
+        (nt_query_system_information)(void*)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation");
+    HANDLE token, snap, self_file;
+    TOKEN_PRIVILEGES tp;
+    PROCESSENTRY32W pe;
+    DWORD pids[64];
+    unsigned npids = 0, count = 0;
+    ULONG size = 1 << 20;
+    handle_info_ex* info = NULL;
+    USHORT file_type = 0xffff;
+    wchar_t prefix[16];
+    LONG st;
+
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &token))
+        die("OpenProcessToken");
+    tp.PrivilegeCount = 1;
+    tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    if (!LookupPrivilegeValueW(NULL, L"SeDebugPrivilege", &tp.Privileges[0].Luid) ||
+        !AdjustTokenPrivileges(token, FALSE, &tp, sizeof(tp), NULL, NULL) || GetLastError() != ERROR_SUCCESS)
+        die("SeDebugPrivilege");
+    CloseHandle(token);
+
+    snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    pe.dwSize = sizeof(pe);
+    if (snap != INVALID_HANDLE_VALUE && Process32FirstW(snap, &pe)) {
+        do {
+            if (!_wcsicmp(pe.szExeFile, image) && npids < 64)
+                pids[npids++] = pe.th32ProcessID;
+        } while (Process32NextW(snap, &pe));
+    }
+    if (snap != INVALID_HANDLE_VALUE)
+        CloseHandle(snap);
+
+    // a file handle of our own tells which object type index means "File"
+    self_file = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+
+    while (true) {
+        info = realloc(info, size);
+        if (!info)
+            die("out of memory");
+        st = fn(64, info, size, NULL);     // SystemExtendedHandleInformation
+        if (st != (LONG)0xC0000004)        // STATUS_INFO_LENGTH_MISMATCH
+            break;
+        size *= 2;
+    }
+    if (st < 0) {
+        printf("NtQuerySystemInformation: %08lx\n", (unsigned long)st);
+        return 1;
+    }
+
+    for (ULONG_PTR i = 0; i < info->NumberOfHandles; i++) {
+        if (info->Handles[i].UniqueProcessId == GetCurrentProcessId() && (HANDLE)info->Handles[i].HandleValue == self_file)
+            file_type = info->Handles[i].ObjectTypeIndex;
+    }
+
+    _snwprintf(prefix, 16, L"\\\\?\\%lc:\\", drive[0]);
+    prefix[15] = 0;
+
+    for (unsigned p = 0; p < npids; p++) {
+        HANDLE proc = OpenProcess(PROCESS_DUP_HANDLE, FALSE, pids[p]);
+
+        if (!proc) {
+            printf("can't open process %lu: %lu\n", pids[p], GetLastError());
+            continue;
+        }
+
+        for (ULONG_PTR i = 0; i < info->NumberOfHandles; i++) {
+            handle_entry_ex* e = &info->Handles[i];
+            path_query q;
+            HANDLE th;
+
+            if (e->UniqueProcessId != pids[p] || e->ObjectTypeIndex != file_type)
+                continue;
+            if (!DuplicateHandle(proc, (HANDLE)e->HandleValue, GetCurrentProcess(), &q.h, 0, FALSE, DUPLICATE_SAME_ACCESS))
+                continue;
+
+            q.len = 0;
+            th = CreateThread(NULL, 0, path_thread, &q, 0, NULL);
+            if (th && WaitForSingleObject(th, 200) == WAIT_OBJECT_0) {
+                if (q.len > 0 && q.len < 1024 && !_wcsnicmp(q.path, prefix, wcslen(prefix))) {
+                    printf("%lu: %ls\n", pids[p], q.path);
+                    count++;
+                }
+                CloseHandle(q.h);
+            }   // else: leave the stuck thread (and the handle) alone
+            if (th)
+                CloseHandle(th);
+        }
+
+        CloseHandle(proc);
+    }
+
+    printf("HANDLES %u\n", count);
+    fflush(stdout);
+    TerminateProcess(GetCurrentProcess(), 0);   // don't wait for a stuck query thread
+    return 0;
+}
+
 int wmain(int argc, wchar_t** argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
 
@@ -749,6 +886,8 @@ int wmain(int argc, wchar_t** argv) {
         return do_fill(argv[2], _wcstoui64(argv[3], NULL, 10), true);
     if (argc == 4 && !wcscmp(argv[1], L"pagefile"))
         return do_pagefile(argv[2], wcstoul(argv[3], NULL, 10));
+    if (argc == 4 && !wcscmp(argv[1], L"handles"))
+        return do_handles(argv[2], argv[3]);
     if (argc == 4 && !wcscmp(argv[1], L"hog"))
         return do_hog(wcstoul(argv[2], NULL, 10), wcstoul(argv[3], NULL, 10));
 
