@@ -893,6 +893,7 @@ class VM:
         self.usb = {}          # id -> image
         self.boot_recoveries = []  # what wait_boot() had to do (reported by the harness)
         self.usb_args = {}     # id -> (image, attach() keyword arguments), to plug back in after a power cut
+        self.nvme_ports = {}   # id -> PCIe root port of a hot-plugged NVMe disk
         self.httpd = None
         self.serve_dir = None
 
@@ -917,6 +918,8 @@ class VM:
     def stop(self):
         run(["make", "-s", "-C", ROOT, "stop"], check=False)
         self.usb.clear()
+        self.usb_args.clear()
+        self.nvme_ports.clear()
 
     def wait(self, seconds=600):
         deadline = time.time() + seconds
@@ -979,6 +982,7 @@ class VM:
         disks = dict(self.usb_args)
         self.usb.clear()
         self.usb_args.clear()
+        self.nvme_ports.clear()
         run(["make", "-s", "-C", ROOT, "start"])
         if not self.wait_boot(timeout):
             raise RuntimeError("VM didn't come back after the power cut: " + self.diagnose("powercut"))
@@ -1207,8 +1211,10 @@ class VM:
 
     # ---- disks (USB storage, hot-pluggable) ----
 
-    def attach(self, ident, image, sector=512, phys=None, removable=False, readonly=False, serial=None, nbd=None):
-        """Hot-plugs an image as a USB disk; nbd: a CacheDisk to use instead of the image file."""
+    def attach(self, ident, image, sector=512, phys=None, removable=False, readonly=False, serial=None, nbd=None, nvme=False):
+        """Hot-plugs an image as a USB disk; nbd: a CacheDisk to use instead of the image file;
+        nvme: an NVMe disk on a PCIe hotplug port instead (Windows doesn't send TRIM to USB
+        bulk-only disks, and QEMU's UAS device doesn't enumerate in this guest)."""
         if any(n.get("node-name") == "n" + ident for n in qmp("query-named-block-nodes", flat=True)):
             self.detach(ident)           # left behind by an interrupted run
         q = QMP()
@@ -1219,13 +1225,23 @@ class VM:
                 f = {"driver": "file", "filename": image, "aio": "threads"}
             q.cmd("blockdev-add", **{"driver": "raw", "node-name": "n" + ident, "read-only": readonly, "discard": "unmap",
                                       "file": f, "cache": {"direct": False}})
-            q.cmd("device_add", driver="usb-storage", id="d" + ident, drive="n" + ident, bus="xhci.0", removable=removable,
-                  serial=serial or ("WL" + ident.upper())[:20], logical_block_size=sector, physical_block_size=phys or sector,
-                  **({"write-cache": "on"} if nbd else {}))
+            common = dict(serial=serial or ("WL" + ident.upper())[:20], logical_block_size=sector, physical_block_size=phys or sector,
+                          **({"write-cache": "on"} if nbd else {}))
+            if nvme:
+                port = next((b for b in ("rp1", "rp2") if b not in self.nvme_ports.values()), None)
+                if port is None:
+                    raise RuntimeError("no free PCIe hotplug port")
+                q.cmd("device_add", driver="nvme", id="d" + ident, drive="n" + ident, bus=port, serial=common["serial"],
+                      logical_block_size=sector, physical_block_size=phys or sector)
+            else:
+                q.cmd("device_add", driver="usb-storage", id="d" + ident, drive="n" + ident, bus="xhci.0", removable=removable, **common)
         finally:
             q.close()
         self.usb[ident] = image
-        self.usb_args[ident] = (image, dict(sector=sector, phys=phys, removable=removable, readonly=readonly, serial=serial, nbd=nbd))
+        self.usb_args[ident] = (image, dict(sector=sector, phys=phys, removable=removable, readonly=readonly, serial=serial, nbd=nbd,
+                                            nvme=nvme))
+        if nvme:
+            self.nvme_ports[ident] = port
 
     def detach(self, ident, wait=30):
         """Unplugs a USB disk (a surprise removal for the guest) and releases the image."""
@@ -1256,12 +1272,13 @@ class VM:
             q.close()
         self.usb.pop(ident, None)
         self.usb_args.pop(ident, None)
+        self.nvme_ports.pop(ident, None)
 
     def detach_all(self):
         """Unplugs every test disk, including ones left behind by an earlier, interrupted run."""
         idents = set(self.usb)
         devs = qmp("qom-list", path="/machine/peripheral")
-        idents |= {d["name"][1:] for d in devs if d["name"].startswith("d") and d.get("type", "").startswith("child<usb-storage")}
+        idents |= {d["name"][1:] for d in devs if d["name"].startswith("d") and d.get("type", "").startswith(("child<usb-storage", "child<nvme"))}
         idents |= {n["node-name"][1:] for n in qmp("query-named-block-nodes", flat=True)
                    if n.get("node-name", "").startswith("n") and n.get("drv") == "raw"}
         for ident in sorted(idents):
@@ -1272,7 +1289,8 @@ class VM:
     def blockstats(self, ident):
         """I/O counters of a hot-plugged disk (flush_operations, unmap_operations, ...)."""
         for d in qmp("query-blockstats"):
-            if f"/d{ident}/" in d.get("qdev", "") or d.get("qdev", "").endswith(f"/d{ident}") or d.get("device") == "n" + ident:
+            qdev = d.get("qdev", "")
+            if f"/d{ident}/" in qdev or qdev.endswith(f"/d{ident}") or qdev == "d" + ident or d.get("device") == "n" + ident:
                 return d["stats"]
         for d in qmp("query-blockstats", **{"query-nodes": True}):
             if d.get("node-name") == "n" + ident:

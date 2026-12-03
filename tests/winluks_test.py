@@ -67,7 +67,9 @@ def test(name, title, reboots=False, verifier=True):
 
 LOG_RESIZE = "CHKDSK is adjusting the size of the log file."
 CHKDSK_NORMAL = [
-    r"^The type of the file system is NTFS\.$", r"^The specified object was not found\.$", r"^Volume label is ",
+    r"^The type of the file system is NTFS\.$", r"^The specified object was not found\.$",
+    r"^The shadow copy provider had an unexpected error while trying to process the specified operation\.$",   # no VSS on our volumes
+    r"^Volume label is ",
     r"^WARNING!  /F parameter not specified\.$", r"^Running CHKDSK in read-only mode\.$",
     r"^Stage \d: Examining (basic file system structure|file name linkage|security descriptors) \.\.\.$",
     r"^\d+ (file records|large file records|bad file records|index entries|unindexed files|reparse records|data files) "
@@ -83,6 +85,8 @@ CHKDSK_NORMAL = [
 
 
 class Ctx:
+    driver_log_text = ""
+
     def __init__(self, vm, seed):
         self.vm = vm
         self.seed = seed
@@ -233,6 +237,20 @@ class Ctx:
             self.vm.detach_all()
         except Exception as e:
             problems.append(f"detaching failed: {e}")
+        try:
+            self.driver_log_text = self.vm.driver_log()
+        except Exception as e:
+            self.driver_log_text = f"(couldn't read the driver log: {e})"
+        try:
+            # every test must leave nothing behind: the idle driver unloads (a leaked device
+            # object, e.g. a file system still mounted on a closed volume, keeps it in STOP_PENDING)
+            code, out, _ = self.vm.ps("sc.exe stop winluks | Out-Null; for ($i = 0; $i -lt 30; $i++) { "
+                                      "$s = (sc.exe query winluks | Select-String STATE); if ($s -match 'STOPPED') { break }; Start-Sleep 1 }; "
+                                      "\"DRIVER_STATE: $s\"", timeout=120)
+            if "STOPPED" not in out:
+                problems.append(f"the idle driver didn't unload (leaked device object?): {out.strip()}")
+        except Exception as e:
+            problems.append(f"stopping the driver failed: {e}")
         for cd in self.cache_disks:
             cd.stop()
         for desc, image, off, ln, h in self.protected:
@@ -1063,8 +1081,19 @@ def t14(ctx):
     files = {"ro.txt": b"read only\r\n", "big.bin": gen_bytes(ctx.seed, 14, 3 * MiB)}
     c = ctx.ntfs_container("t14", luks2(), 256 * MiB, files)
     ctx.protect("t14", c.path)
-    whole = sha256_file(c.path)
     letter = ctx.letter()
+
+    # Windows doesn't mount an mkntfs-made NTFS read-only before it was mounted read-write
+    # once (it initializes the log file then); that holds for any write-protected disk.
+    n = ctx.attach("t14", c.path)
+    vol, _, out = ctx.open(f"disk{n}", PW, f"--letter {letter} --readonly")
+    log(f"read-only open of a never-mounted mkntfs volume: {out.strip()}")
+    ctx.close(f"{letter}:")
+    vol, _, out = ctx.open(f"disk{n}", PW, f"--letter {letter}")
+    expect("NTFS" in out, f"NTFS not recognized: {out}")
+    ctx.close(f"{letter}:")
+    vm.detach("t14")
+    whole = sha256_file(c.path)
 
     n = ctx.attach("t14", c.path)
     ctx.open(f"disk{n}", PW, f"--letter {letter} --readonly")
@@ -1098,15 +1127,28 @@ def t14(ctx):
 
     # TRIM: not passed through unless allowed
     for allow in (False, True):
-        n = ctx.attach("t14", c.path)
+        n = ctx.attach("t14", c.path, nvme=True)    # Windows doesn't TRIM USB bulk-only disks
         ctx.open(f"disk{n}", PW, f"--letter {letter}" + (" --allow-discards" if allow else ""))
-        expect(("discards" in ctx.status()) == allow, f"status: discards should be {'on' if allow else 'off'}")
+        st = ctx.status()
+        expect(("discards" in st) == allow, f"status: discards should be {'on' if allow else 'off'}")
+        expect("no-TRIM-on-disk" not in st, f"the NVMe test disk doesn't offer TRIM:\n{st}")
         u0 = vm.blockstats("t14")["unmap_operations"]
         vm.ps(f"$b = New-Object byte[] 1048576; (New-Object Random 5).NextBytes($b); $f = [IO.File]::Create('{letter}:\\trimme.bin'); "
-              f"for ($i = 0; $i -lt 64; $i++) {{ $f.Write($b, 0, $b.Length) }}; $f.Close()", timeout=600)
-        z_before = None
-        vm.ps(f"Remove-Item {letter}:\\trimme.bin; Optimize-Volume -DriveLetter {letter} -ReTrim -ErrorAction SilentlyContinue", timeout=900)
-        time.sleep(3)
+              f"for ($i = 0; $i -lt 64; $i++) {{ $f.Write($b, 0, $b.Length) }}; $f.Flush($true); $f.Close()", timeout=600)
+        z_before = zero_blocks(c.path)
+        # NTFS trims the freed clusters itself, some seconds after the delete. (A retrim with
+        # defrag /L or Optimize-Volume isn't possible: storage management doesn't list our volumes.)
+        vm.ps(f"Remove-Item {letter}:\\trimme.bin", timeout=120)
+        trims = 0
+        deadline = time.time() + (120 if allow else 45)
+        while time.time() < deadline:
+            time.sleep(5)
+            m = re.search(r"(\d+) trims", ctx.status())
+            trims = int(m.group(1)) if m else 0
+            if allow and trims and vm.blockstats("t14")["unmap_operations"] > u0:
+                time.sleep(10)      # NTFS may send the rest of the ranges in further requests
+                break
+        log(f"TRIM requests the volume passed down: {trims}")
         u1 = vm.blockstats("t14")["unmap_operations"]
         ctx.expect_chkdsk(letter)
         expect(ctx.sha(f"{letter}:\\big.bin") == hashlib.sha256(files["big.bin"]).hexdigest(), "data damaged by TRIM")
@@ -1115,8 +1157,11 @@ def t14(ctx):
         log(f"TRIM allowed={allow}: unmap operations {u0} -> {u1}")
         if allow:
             expect(u1 > u0, "TRIM was allowed but nothing reached the disk")
-            expect(zero_blocks(c.path) >= 64 * MiB // 4096 // 2, "the trimmed file's blocks weren't discarded on the disk")
+            z_after = zero_blocks(c.path)
+            log(f"zero 4 KiB blocks in the image: {z_before} -> {z_after}")
+            expect(z_after - z_before >= 64 * MiB // 4096 // 2, f"the trimmed file's blocks weren't discarded on the disk ({z_before} -> {z_after} zero blocks)")
         else:
+            expect(trims == 0, f"the volume passed {trims} TRIM requests down although discards weren't allowed")
             expect(u1 == u0, f"TRIM reached the disk although discards weren't allowed ({u0} -> {u1})")
     host_verify_ntfs(c, {k: hashlib.sha256(v).hexdigest() for k, v in files.items()})
 
@@ -1197,8 +1242,7 @@ def t18(ctx):
 # Runner
 # ---------------------------------------------------------------------------
 
-def check_driver_log(vm):
-    log_text = vm.driver_log()
+def check_driver_log(log_text):
     bad = [l for l in log_text.splitlines() if re.search(r"self-test FAILED|differs from software|leak", l)]
     return bad
 
@@ -1226,7 +1270,9 @@ def run_tests(vm, selected, args, label=""):
             if new_dumps:
                 analysis = vm.analyze_dump(new_dumps[-1].split(" ")[0])
                 problems.append(f"BUGCHECK: {new_dumps}\n{analysis[-4000:]}")
-            problems += [f"driver log: {l}" for l in check_driver_log(vm)]
+            problems += [f"driver log: {l}" for l in check_driver_log(ctx.driver_log_text)]
+            with open(os.path.join(WORK, f"driverlog_{name}.txt"), "w") as f:
+                f.write(ctx.driver_log_text)
             if problems and status == "PASS":
                 status, msg = "FAIL", "\n".join(problems)
             elif problems:

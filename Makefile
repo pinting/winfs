@@ -25,7 +25,7 @@ VMCTL := /usr/bin/python3 vm/vm_ctl.py
 PS := /usr/bin/python3 vm/winrm_exec.py
 AUDIT := /usr/bin/python3 vm/kvm_audit.py
 
-# QEMU: q35 with KVM, OVMF, a TPM 2.0 (swtpm), an xHCI controller for hot-plugged
+# QEMU: q35 with KVM, OVMF, a TPM 2.0 (swtpm), an xHCI controller and PCIe root ports for hot-plugged
 # test disks; QMP on vm/qmp.sock; WinRM, RDP and VNC on 127.0.0.1 only.
 # $(call qemu,ARGS) starts swtpm and QEMU in the background.
 OVMF := -drive if=pflash,format=raw,unit=0,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M
@@ -45,6 +45,7 @@ qemu-system-x86_64 -name winvol -enable-kvm -machine q35,smm=on,accel=kvm \
 	-drive id=disk0,if=none,file=$(VM)/windows.qcow2,format=qcow2,cache=writeback -device ide-hd,drive=disk0,bus=ide.0,bootindex=1 \
 	-netdev user,id=net0,hostfwd=tcp:127.0.0.1:3389-:3389,hostfwd=tcp:127.0.0.1:5985-:5985 -device e1000e,netdev=net0 \
 	-vga std -usb -device usb-tablet -device qemu-xhci,id=xhci \
+	-device pcie-root-port,id=rp1,chassis=1,slot=1 -device pcie-root-port,id=rp2,chassis=2,slot=2 \
 	-display vnc=127.0.0.1:0 -qmp unix:$(VM)/qmp.sock,server=on,wait=off -serial file:$(VM)/serial.log -rtc base=utc \
 	-msg timestamp=on -action shutdown=pause,panic=pause -D $(VM)/qemu.log -d guest_errors \
 	-daemonize -pidfile $(VM)/qemu.pid </dev/null 2>>$(VM)/qemu.stderr || {
