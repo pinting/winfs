@@ -135,6 +135,30 @@ class Ctx:
         """The header area must be byte-for-byte unchanged when the test ends."""
         self.protected.append((desc, image, offset, length, region_sha256(image, offset, length)))
 
+    def explorer_on(self, letter, folder):
+        """Opens an Explorer window on the desktop showing letter:\\folder (a new folder each
+        time: Explorer only reactivates a window already showing the same path) and waits
+        until Explorer holds handles on the drive; returns how many."""
+        vm = self.vm
+        vm.ps(f"New-Item -ItemType Directory {letter}:\\{folder} -Force | Out-Null", timeout=60)
+        vm.run_interactive(f"explorer.exe {letter}:\\{folder}", wait=False)
+        held, out = 0, ""
+        for _ in range(10):
+            time.sleep(3)
+            code, out, _ = vm.ps(f"& {GUEST_DIR}\\fsx.exe handles explorer.exe {letter}:", timeout=120)
+            m = re.search(r"HANDLES (\d+)", out)
+            held = int(m.group(1)) if m else 0
+            if held:
+                break
+        expect(held > 0, f"Explorer holds no handle on {letter}: (the test would prove nothing):\n{out}")
+        log(f"Explorer holds {held} handle(s) on {letter}:")
+        return held
+
+    def explorer_handles(self, letter):
+        code, out, _ = self.vm.ps(f"& {GUEST_DIR}\\fsx.exe handles explorer.exe {letter}:", timeout=120)
+        m = re.search(r"HANDLES (\d+)", out)
+        return int(m.group(1)) if m else -1
+
     def rewrite_header(self, path, fn):
         """Checks a protected image's header, rewrites its LUKS2 JSON with fn, and protects the new header."""
         for e in [e for e in self.protected if e[1] == path]:
@@ -947,7 +971,7 @@ def t10(ctx):
 # T11 removal
 # ---------------------------------------------------------------------------
 
-@test("T11", "USB removal: safe removal vetoed while busy, allowed when idle; surprise removal under load; re-plug and reopen")
+@test("T11", "USB removal: safe removal vetoed while busy, allowed when idle (Explorer showing it); surprise removal under load; re-plug and reopen")
 def t11(ctx):
     vm = ctx.vm
     files = {"a.bin": gen_bytes(ctx.seed, 11, 777777)}
@@ -964,8 +988,10 @@ def t11(ctx):
     expect(ctx.sha(f"{letter}:\\a.bin") == ha, "volume unusable after a vetoed removal")
     vm.kill(holder)
     time.sleep(3)
+    # an Explorer window on the drive doesn't count: it lets go on the disk's query-remove
+    ctx.explorer_on(letter, "t11")
     code, out, _ = vm.ps(f"& {GUEST_DIR}\\ejector.exe WLT11")
-    expect("EJECT_OK" in out, f"safe removal of an idle volume failed:\n{out}")
+    expect("EJECT_OK" in out, f"safe removal of an idle volume (Explorer showing it) failed:\n{out}")
     time.sleep(3)
     expect("no containers are open" in ctx.status(), "the volume survived the safe removal")
     vm.detach("t11")
@@ -1260,28 +1286,16 @@ def t18(ctx):
     letter = ctx.letter()
 
     def explorer_on_drive(folder):
-        # (a new folder each time: Explorer only reactivates a window already showing the same path)
         ctx.open(f"disk{n}", PW, f"--letter {letter}")
-        vm.ps(f"New-Item -ItemType Directory {letter}:\\{folder} -Force | Out-Null", timeout=60)
-        vm.run_interactive(f"explorer.exe {letter}:\\{folder}", wait=False)
-        held = 0
-        for _ in range(10):
-            time.sleep(3)
-            code, out, _ = vm.ps(f"& {GUEST_DIR}\\fsx.exe handles explorer.exe {letter}:", timeout=120)
-            m = re.search(r"HANDLES (\d+)", out)
-            held = int(m.group(1)) if m else 0
-            if held:
-                break
-        expect(held > 0, f"Explorer holds no handle on {letter}: (the test would prove nothing):\n{out}")
-        log(f"Explorer holds {held} handle(s) on {letter}:")
+        ctx.explorer_on(letter, folder)
 
     # from session 0 the remove-pending broadcast doesn't reach Explorer: only the file
     # system's lock notification (through our target device relation) can make it let go
     explorer_on_drive("service")
     rc, out = vm.winluks(f"close {letter}:")
     expect(rc == 0, f"closing from a service session with Explorer on the drive failed (exit code {rc}):\n{out}")
-    code, out, _ = vm.ps(f"& {GUEST_DIR}\\fsx.exe handles explorer.exe {letter}:", timeout=120)
-    expect("HANDLES 0" in out, f"Explorer still holds handles on the closed drive:\n{out}")
+    held = ctx.explorer_handles(letter)
+    expect(held == 0, f"Explorer still holds {held} handle(s) on the closed drive")
 
     # from the user's desktop
     explorer_on_drive("desktop")
