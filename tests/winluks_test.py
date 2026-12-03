@@ -271,7 +271,8 @@ class Ctx:
         dev = f"\\\\?\\GLOBALROOT\\Device\\WinLuksVolume{vol}"
         code, out, err = self.vm.ps(f"& {GUEST_DIR}\\blktest.exe run '{dev}' {seed} {epochs} {ios} {threads} {max_sectors} {trims} "
                                     f"{ack} {map_out} {flags}; \"RC=$LASTEXITCODE\"", timeout=timeout)
-        return out
+        # PowerShell's own errors (blktest not started at all) go to stderr: keep them with the output
+        return out + (f"\nSTDERR: {err.strip()[-2000:]}" if err.strip() and "RC=0" not in out else "")
 
     # ---- cleanup ----
 

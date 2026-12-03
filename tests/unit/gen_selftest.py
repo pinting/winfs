@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-2.1-or-later
 # Copyright (C) 2026 Dénes Tornyi
-"""Writes common/luks_selftest_vectors.h: the expected SHA-256 of the ciphertext of
+"""Writes luks/src/common/luks_selftest_vectors.h (run it with that file as stdout): the expected SHA-256 of the ciphertext of
 deterministic sector-cipher cases, computed with OpenSSL (Python 'cryptography') as an
 independent oracle. winluks.sys runs these at load (software and AES-NI paths) and
 refuses to unlock anything if one fails."""

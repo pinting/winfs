@@ -1540,6 +1540,16 @@ class VM:
     def deploy(self):
         """Copies the current build into the guest and (re)installs the driver."""
         files = [os.path.join(d, f) for d in (DIST, TOOLS) for f in sorted(os.listdir(d)) if f.endswith((".exe", ".sys"))]
+        # Defender's machine-learning heuristics take freshly built test tools for malware
+        # (blktest.exe as Trojan:Win32/Bearfoos.A!ml) and delete them mid-run. Only the tool
+        # folders are excluded; the volumes under test stay scanned (IfsTest's Virus group
+        # relies on that).
+        # The development build (test-signed, no reputation) gets flagged too: winluks.sys where
+        # "winluks install" puts it, and winluks.exe.
+        self.ps("Add-MpPreference -ExclusionPath 'C:\\winluks','C:\\fstests','C:\\ifstest','C:\\hlkstorage',"
+                "'C:\\Windows\\System32\\drivers\\winluks.sys' "
+                "-ExclusionProcess 'winluks.exe','blktest.exe','fsx.exe','ejector.exe' -ErrorAction SilentlyContinue; "
+                "Remove-MpThreat -ErrorAction SilentlyContinue", timeout=120)
         self.push(files)
         self.winluks("close --all --force", timeout=120)
         self.winluks("uninstall", timeout=120)
