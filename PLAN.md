@@ -25,12 +25,14 @@ independent tools as well: `mkntfs`, `ntfscp`, `ntfscat` and `ntfsfix` (ntfs-3g)
 and `setup_verify.ps1` runs at the first logon (WinRM, RDP, no sleep timeouts) and reports
 to the host over COM1. The installation runs with Secure Boot and a TPM 2.0 (swtpm); the
 VM is then restarted without Secure Boot and with test signing on, so test-signed drivers
-load.
+load. Automatic device encryption is off: a BitLocker system disk made boots after
+simulated power cuts flaky.
 
 `make start` and `make stop` run the VM, and the harness uses the same targets: QEMU with
 KVM, q35, 6 vCPUs, 8 GiB, OVMF, the TPM, a writeback qcow2 system disk, an xHCI controller
 for hot-plugged USB test disks. QMP is on `vm/qmp.sock`; WinRM, RDP and VNC listen on
-127.0.0.1 only.
+127.0.0.1 only. QEMU pauses instead of exiting when the guest powers off or panics (the
+harness decides what happens next) and logs guest errors to `vm/qemu.log`.
 
 `vm/vm_ctl.py` (QMP, keys, screenshots), `vm/winrm_exec.py` (PowerShell in the guest) and
 `vm/kvm_audit.py` (can the host run the VM) control it by hand.

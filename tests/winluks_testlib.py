@@ -791,9 +791,13 @@ class QMP:
         self.s.settimeout(60)
         self.s.connect(path)
         self.f = self.s.makefile("rwb", buffering=0)
-        self.f.readline()
-        self.events = []
-        self.cmd("qmp_capabilities")
+        try:
+            self.f.readline()
+            self.events = []
+            self.cmd("qmp_capabilities")
+        except BaseException:
+            self.close()
+            raise
 
     def cmd(self, name, **args):
         msg = {"execute": name}
@@ -810,6 +814,9 @@ class QMP:
             return resp.get("return")
 
     def close(self):
+        # the makefile() wrapper holds its own reference: the socket (and QEMU's only QMP
+        # client slot) stays open until both are closed
+        self.f.close()
         self.s.close()
 
 
@@ -835,11 +842,12 @@ class CacheDisk:
             if os.path.exists(f):
                 os.unlink(f)
         self.proc = subprocess.Popen(["/usr/bin/python3", os.path.join(ROOT, "tests", "nbd_cache_server.py"), image, self.sock,
-                                      self.ctl_sock, "--atom", str(atom)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                                      self.ctl_sock, "--atom", str(atom)], stdout=subprocess.DEVNULL,
+                                     stderr=open(os.path.join(WORK, f"nbd_{ident}.log"), "ab"))
         deadline = time.time() + 10
         while not (os.path.exists(self.sock) and os.path.exists(self.ctl_sock)):
             if time.time() > deadline or self.proc.poll() is not None:
-                raise RuntimeError(f"NBD server didn't start: {self.proc.stderr.read().decode(errors='replace')}")
+                raise RuntimeError(f"NBD server didn't start; see {os.path.join(WORK, f'nbd_{ident}.log')}")
             time.sleep(0.05)
 
     def ctl(self, line):
@@ -883,6 +891,8 @@ class VM:
         self.winrm = winrm
         self.endpoint, self.user, self.password = endpoint, user, password
         self.usb = {}          # id -> image
+        self.boot_recoveries = []  # what wait_boot() had to do (reported by the harness)
+        self.usb_args = {}     # id -> (image, attach() keyword arguments), to plug back in after a power cut
         self.httpd = None
         self.serve_dir = None
 
@@ -928,35 +938,109 @@ class VM:
             pass
         time.sleep(20)
         if not self.wait(timeout):
-            raise RuntimeError("VM didn't come back after a reboot")
+            raise RuntimeError("VM didn't come back after a reboot: " + self.diagnose("reboot"))
 
     def power_cut(self, cache_disks=(), seed=0, p=0.5, timeout=900):
-        """Stops the guest, makes the volatile-cache disks lose (some of) their unflushed
-        writes, presses reset and waits for Windows to come back. Returns the crash summaries."""
-        # The cut happens while the guest runs: QEMU flushes every disk when the VM stops.
-        # From the crash on, the cache disks fail every request (they are off), so nothing
-        # written later can be acknowledged by the guest.
+        """A power cut of the whole machine: the volatile-cache disks lose (some of) their
+        unflushed writes, then QEMU (and the TPM emulator) are stopped and started again,
+        the USB disks are plugged back in, and Windows boots. Returns the crash summaries.
+
+        The cut of the disks under test happens while the guest runs (from then on they fail
+        every request, so nothing written later can be acknowledged). QEMU's "stop" flushes
+        the system disk, which keeps C: consistent; it isn't under test. A fresh QEMU process
+        is used rather than system_reset: after repeated warm resets the emulated TPM ends up
+        in a state where Windows Boot Manager can't unlock the BitLocker-protected system disk
+        (0xc000000f at the recovery screen) until QEMU and swtpm restart."""
         res = [cd.crash(seed + i, p) for i, cd in enumerate(cache_disks)]
+        pid_file = os.path.join(VM_DIR, "qemu.pid")
+        pid = int(open(pid_file).read().strip()) if os.path.exists(pid_file) else None
         q = QMP()
         try:
             q.cmd("stop")
-            q.cmd("system_reset")
-            for cd in cache_disks:
-                cd.ctl("POWERON")
-            q.cmd("cont")
+            try:
+                q.cmd("quit")
+            except Exception:
+                pass                    # QEMU may close the socket before replying
         finally:
-            q.close()
-        time.sleep(15)
-        if not self.wait(timeout):
-            raise RuntimeError("VM didn't come back after the power cut")
+            try:
+                q.close()
+            except Exception:
+                pass
+        deadline = time.time() + 60
+        while pid and time.time() < deadline:
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                break
+            time.sleep(0.5)
+        run(["make", "-s", "-C", ROOT, "stop"], check=False)       # swtpm and pid files
+        for cd in cache_disks:
+            cd.ctl("POWERON")
+        disks = dict(self.usb_args)
+        self.usb.clear()
+        self.usb_args.clear()
+        run(["make", "-s", "-C", ROOT, "start"])
+        if not self.wait_boot(timeout):
+            raise RuntimeError("VM didn't come back after the power cut: " + self.diagnose("powercut"))
+        for ident, (image, kw) in disks.items():
+            self.attach(ident, image, **kw)
         return res
+
+    def wait_boot(self, timeout=900):
+        """Waits for Windows after a reset. Now and then Windows Boot Manager stops at its
+        recovery screen after an unclean reset ("Your PC couldn't turn off properly",
+        0xc000000f), before Windows or any driver of ours runs; it waits for a key and
+        eventually powers off. Do what a user would: press Enter, or press reset if the
+        guest powered off. (Nothing of the guest's has touched the test disks by then.)"""
+        deadline = time.time() + timeout
+        start = time.time()
+        last_key = start
+        time.sleep(15)
+        while time.time() < deadline:
+            if self.wait(30):
+                return True
+            try:
+                st = qmp("query-status")["status"]
+            except Exception:
+                st = "?"
+            if st == "shutdown":
+                self.boot_recoveries.append("reset after a guest power-off at the boot manager")
+                q = QMP()
+                try:
+                    q.cmd("system_reset")
+                    q.cmd("cont")
+                finally:
+                    q.close()
+                last_key = time.time()
+            elif time.time() - start > 120 and time.time() - last_key > 60:
+                self.diagnose("boot")
+                self.boot_recoveries.append("Enter at the boot screen")
+                try:
+                    qmp("send-key", keys=[{"type": "qcode", "data": "ret"}])
+                except Exception:
+                    pass
+                last_key = time.time()
+        return False
+
+    def diagnose(self, tag):
+        """QEMU's run state and a screenshot of the guest screen (for a VM that doesn't answer)."""
+        shot = os.path.join(WORK, f"screen_{tag}_{time.strftime('%H%M%S')}.png")
+        try:
+            q = QMP()
+            try:
+                st = q.cmd("query-status")
+                q.cmd("screendump", filename=shot, format="png")
+            finally:
+                q.close()
+            return f"QEMU status {st}, screenshot {shot}"
+        except Exception as e:
+            return f"QEMU unreachable ({e!r}); see {os.path.join(VM_DIR, 'qemu.log')}"
 
     def hard_reset(self, timeout=900):
         """Presses reset: no flush, no shutdown (a power cut for the guest)."""
         qmp("system_reset")
-        time.sleep(15)
-        if not self.wait(timeout):
-            raise RuntimeError("VM didn't come back after a reset")
+        if not self.wait_boot(timeout):
+            raise RuntimeError("VM didn't come back after a reset: " + self.diagnose("reset"))
 
     # ---- commands ----
 
@@ -1125,6 +1209,8 @@ class VM:
 
     def attach(self, ident, image, sector=512, phys=None, removable=False, readonly=False, serial=None, nbd=None):
         """Hot-plugs an image as a USB disk; nbd: a CacheDisk to use instead of the image file."""
+        if any(n.get("node-name") == "n" + ident for n in qmp("query-named-block-nodes", flat=True)):
+            self.detach(ident)           # left behind by an interrupted run
         q = QMP()
         try:
             if nbd:
@@ -1139,6 +1225,7 @@ class VM:
         finally:
             q.close()
         self.usb[ident] = image
+        self.usb_args[ident] = (image, dict(sector=sector, phys=phys, removable=removable, readonly=readonly, serial=serial, nbd=nbd))
 
     def detach(self, ident, wait=30):
         """Unplugs a USB disk (a surprise removal for the guest) and releases the image."""
@@ -1168,10 +1255,19 @@ class VM:
         finally:
             q.close()
         self.usb.pop(ident, None)
+        self.usb_args.pop(ident, None)
 
     def detach_all(self):
-        for ident in list(self.usb):
+        """Unplugs every test disk, including ones left behind by an earlier, interrupted run."""
+        idents = set(self.usb)
+        devs = qmp("qom-list", path="/machine/peripheral")
+        idents |= {d["name"][1:] for d in devs if d["name"].startswith("d") and d.get("type", "").startswith("child<usb-storage")}
+        idents |= {n["node-name"][1:] for n in qmp("query-named-block-nodes", flat=True)
+                   if n.get("node-name", "").startswith("n") and n.get("drv") == "raw"}
+        for ident in sorted(idents):
             self.detach(ident)
+        self.usb.clear()
+        self.usb_args.clear()
 
     def blockstats(self, ident):
         """I/O counters of a hot-plugged disk (flush_operations, unmap_operations, ...)."""

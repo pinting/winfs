@@ -18,10 +18,15 @@ Usage: nbd_cache_server.py <image> <nbd.sock> <control.sock> [--atom 4096]
 
 Control socket (one line per command, one line reply):
   STATS                 -> JSON counters
-  CRASH <seed> [<p>]    -> the power goes out: apply each pending atom with probability p
+  CRASH <seed> [<p>] [<max_writes>]
+                        -> the power goes out: apply each pending atom with probability p
                            (default 0.5), choosing a random version; drop the rest. From then
                            on every request fails with EIO (the disk is off) until POWERON.
-                           Reply: JSON summary.
+                           The cut happens just before the k-th write request that arrives
+                           after the command (k random in 1..max_writes, default 1000), so it
+                           lands in the middle of a write burst, not in the quiet moment after
+                           a flush when the control command happens to be served; if no write
+                           comes for 5 s, it happens then. Reply: JSON summary (with "k").
   POWERON               -> the disk works again
   FLUSH                 -> make everything pending durable (like a flush)
   IMAGE <path>          -> switch the backing image (only when no client is connected)
@@ -76,6 +81,7 @@ class Disk:
         self.size = os.fstat(self.f.fileno()).st_size
         self.pending = {}      # atom index -> list of versions (bytes), oldest first
         self.off = False       # powered off by CRASH
+        self.armed = None      # (seed, p, writes_left, event, result) while a CRASH waits for its write
         self.stats = {"reads": 0, "writes": 0, "fua_writes": 0, "flushes": 0, "trims": 0, "write_zeroes": 0,
                       "bytes_written": 0, "crashes": 0}
 
@@ -123,7 +129,9 @@ class Disk:
             self.f.seek(a * self.atom)
             self.f.write(self.pending[a][-1])
         self.pending.clear()
-        os.fsync(self.f.fileno())
+        # No os.fsync: the image file's content *is* the durable state of the simulated disk
+        # (host crashes aren't simulated), and an fsync on a busy host can block every guest
+        # request for many seconds.
 
     def crash(self, seed, p):
         r = random.Random(seed)
@@ -139,7 +147,6 @@ class Disk:
             else:
                 dropped += 1
         self.pending.clear()
-        os.fsync(self.f.fileno())
         self.stats["crashes"] += 1
         self.off = True
         return {"applied": applied, "dropped": dropped, "older_version": older}
@@ -197,6 +204,13 @@ class Server:
                 payload = recv_exact(c, ln) if typ == CMD_WRITE else b""
                 err, data = 0, b""
                 with d.lock:
+                    if d.armed and typ in (CMD_WRITE, CMD_WRITE_ZEROES, CMD_TRIM):
+                        d.armed[2] -= 1
+                        if d.armed[2] <= 0:
+                            seed, p, _, ev, result = d.armed
+                            d.armed = None
+                            result.update(d.crash(seed, p))
+                            ev.set()
                     if d.off and typ != CMD_DISC:
                         err = EIO
                         d.stats["failed_while_off"] = d.stats.get("failed_while_off", 0) + 1
@@ -253,14 +267,28 @@ class Server:
             return "ERR empty"
         cmd = p[0].upper()
         with d.lock:
+            if cmd == "CRASH":
+                seed, prob = int(p[1]), float(p[2]) if len(p) > 2 else 0.5
+                k = random.Random(seed ^ 0x5eed).randint(1, int(p[3]) if len(p) > 3 else 1000)
+                ev, result = threading.Event(), {"k": k}
+                d.armed = [seed, prob, k, ev, result]
+        if cmd == "CRASH":
+            if not ev.wait(5):
+                with d.lock:
+                    if d.armed is not None:          # no write came: cut now
+                        d.armed = None
+                        result.update(d.crash(seed, prob))
+                        result["k"] = "idle"
+                        ev.set()
+            ev.wait()
+            return json.dumps(result)
+        with d.lock:
             if cmd == "STATS":
                 st = dict(d.stats)
                 st["pending_atoms"] = len(d.pending)
                 st["clients"] = self.clients
                 st["image"] = d.path
                 return json.dumps(st)
-            if cmd == "CRASH":
-                return json.dumps(d.crash(int(p[1]), float(p[2]) if len(p) > 2 else 0.5))
             if cmd == "POWERON":
                 d.off = False
                 return "OK"

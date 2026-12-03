@@ -837,10 +837,12 @@ def t10(ctx):
         ack = f"{GUEST_DIR}\\t10_ack.txt"
         vm.ps(f"Remove-Item {ack} -ErrorAction SilentlyContinue")
         dev = f"\\\\?\\GLOBALROOT\\Device\\WinLuksVolume{vol}"
-        ctx.spawn_tool(f"{GUEST_DIR}\\blktest.exe run {dev} {seed} 100000 300 8 64 0 {ack} -", f"{GUEST_DIR}\\t10_out.txt")
+        pid = ctx.spawn_tool(f"{GUEST_DIR}\\blktest.exe run {dev} {seed} 100000 300 8 64 0 {ack} -", f"{GUEST_DIR}\\t10_out.txt")
         time.sleep(delay)
+        expect(vm.alive(pid), "blktest stopped before the power cut:\n" + ctx.guest_text(f"{GUEST_DIR}\\t10_out.txt")[-1500:])
         res = vm.power_cut([cd], seed=seed)
         log(f"power cut {rnd}: {res}")
+        expect(res[0]["applied"] + res[0]["dropped"] > 0, f"power cut {rnd} found no unflushed writes to lose: {res}")
         acked, _ = ctx.ack_count(ack)
         expect(acked > 0, "no epoch was acknowledged before the power cut")
         vm.detach(f"t10r{rnd}")
@@ -857,8 +859,8 @@ def t10(ctx):
         os.unlink(out)
         log(f"power cut {rnd}: {acked} acknowledged epochs intact")
 
-    # NTFS: fsx journal with acknowledgements on C:
-    c = ctx.container("t10_ntfs", luks2(), 256 * MiB)
+    # NTFS: fsx journal with acknowledgements on C: (it writes ~10 MB/s and deletes little: room for minutes)
+    c = ctx.container("t10_ntfs", luks2(), 1024 * MiB)
     ctx.protect("t10 ntfs", c.path)
     cd = ctx.cache_disk("t10n", c.path)
     n = ctx.attach("t10n", c.path, nbd=cd)
@@ -868,8 +870,9 @@ def t10(ctx):
     jack = f"{GUEST_DIR}\\t10_jack.txt"
     vm.ps(f"Remove-Item {jack} -ErrorAction SilentlyContinue; New-Item -ItemType Directory {letter}:\\j | Out-Null")
     jseed = ctx.seed + 4242
-    ctx.spawn_tool(f"{GUEST_DIR}\\fsx.exe journal {letter}:\\j {jack} {jseed} 3600", f"{GUEST_DIR}\\t10_jout.txt")
+    pid = ctx.spawn_tool(f"{GUEST_DIR}\\fsx.exe journal {letter}:\\j {jack} {jseed} 3600", f"{GUEST_DIR}\\t10_jout.txt")
     time.sleep(40)
+    expect(vm.alive(pid), "fsx journal stopped before the power cut:\n" + ctx.guest_text(f"{GUEST_DIR}\\t10_jout.txt")[-1500:])
     res = vm.power_cut([cd], seed=jseed)
     log(f"NTFS power cut: {res}")
     n = vm.wait_disk("WLT10N")
@@ -1231,6 +1234,9 @@ def run_tests(vm, selected, args, label=""):
         except Exception as e:
             status = "ERROR" if status == "PASS" else status
             msg += f"\ncleanup failed: {e!r}"
+        if vm.boot_recoveries:
+            msg += ("\n" if msg else "") + "boot recoveries (Windows Boot Manager, not our driver): " + "; ".join(vm.boot_recoveries)
+            vm.boot_recoveries.clear()
         dt = time.time() - t0
         log(f"===== {name}: {status} ({dt:.0f} s)" + (f"\n{msg}" if msg else ""))
         results.append({"test": name, "title": t["title"], "status": status, "seconds": round(dt), "message": msg})

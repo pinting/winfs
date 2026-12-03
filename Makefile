@@ -46,7 +46,8 @@ qemu-system-x86_64 -name winvol -enable-kvm -machine q35,smm=on,accel=kvm \
 	-netdev user,id=net0,hostfwd=tcp:127.0.0.1:3389-:3389,hostfwd=tcp:127.0.0.1:5985-:5985 -device e1000e,netdev=net0 \
 	-vga std -usb -device usb-tablet -device qemu-xhci,id=xhci \
 	-display vnc=127.0.0.1:0 -qmp unix:$(VM)/qmp.sock,server=on,wait=off -serial file:$(VM)/serial.log -rtc base=utc \
-	-daemonize -pidfile $(VM)/qemu.pid </dev/null || {
+	-msg timestamp=on -action shutdown=pause,panic=pause -D $(VM)/qemu.log -d guest_errors \
+	-daemonize -pidfile $(VM)/qemu.pid </dev/null 2>>$(VM)/qemu.stderr || {
 	kill $$(cat $(VM)/swtpm.pid) 2>/dev/null; exit 1; }
 endef
 
