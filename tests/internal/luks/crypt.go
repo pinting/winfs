@@ -11,115 +11,117 @@ import (
 	"fmt"
 	"os"
 	"strings"
+
+	"golang.org/x/crypto/xts"
 )
 
-// Crypter de- and encrypts payload regions with Go's AES, for containers too big for
-// cryptsetup's whole-payload decryption. The IV rules are dm-crypt's: the IV sector counts
-// 512-byte units from the start of the payload (also with bigger encryption sectors);
-// plain64 is that number, little-endian, in 16 bytes; plain truncates it to 32 bits;
-// essiv:sha256 encrypts it with AES under SHA-256(volume key). Tests check it against
-// cryptsetup (CheckOracle) before trusting it.
+// Crypter de- and encrypts payload regions with Go's AES (XTS from golang.org/x/crypto),
+// for containers too big for cryptsetup's whole-payload decryption. The IV rules are
+// dm-crypt's: the IV sector counts 512-byte units from the start of the payload (also with
+// bigger encryption sectors); plain64 is that number, little-endian, in 16 bytes; plain
+// truncates it to 32 bits; essiv:sha256 encrypts it with AES under SHA-256(volume key).
+// Tests check it against cryptsetup before trusting it.
 type Crypter struct {
-	mode   string // xts or cbc
-	iv     string // plain64, plain, essiv:sha256
 	sector int
-	k1, k2 cipher.Block // XTS: data and tweak keys; CBC: k1
-	essiv  cipher.Block
+	iv     IVRule
+	xts    *xts.Cipher  // XTS
+	cbc    cipher.Block // CBC
 }
 
-// NewCrypter returns a crypter for the container's cipher and volume key.
-func (c *Container) NewCrypter() (*Crypter, error) {
-	parts := strings.SplitN(c.Format.Cipher, "-", 3)
+// IVRule is how a sector's IV comes from its number.
+type IVRule struct {
+	Plain32 bool         // "plain": the number truncated to 32 bits
+	ESSIV   cipher.Block // "essiv:sha256": the number encrypted under SHA-256(key)
+}
+
+// NewSectorCipher returns a crypter for a dm-crypt cipher spec ("aes-xts-plain64",
+// "aes-cbc-essiv:sha256", ...), key and encryption sector size.
+func NewSectorCipher(spec string, key []byte, sector int) (*Crypter, error) {
+	parts := strings.SplitN(spec, "-", 3)
 	if len(parts) != 3 || parts[0] != "aes" {
-		return nil, fmt.Errorf("crypter: unsupported cipher %s", c.Format.Cipher)
+		return nil, fmt.Errorf("crypter: unsupported cipher %s", spec)
 	}
-	cr := &Crypter{mode: parts[1], iv: parts[2], sector: c.Sector}
-	vk := c.VolumeKey
+	cr := &Crypter{sector: sector}
 	var err error
-	switch cr.mode {
+	switch parts[1] {
 	case "xts":
-		if cr.k1, err = aes.NewCipher(vk[:len(vk)/2]); err != nil {
-			return nil, err
-		}
-		if cr.k2, err = aes.NewCipher(vk[len(vk)/2:]); err != nil {
+		if cr.xts, err = xts.NewCipher(aes.NewCipher, key); err != nil {
 			return nil, err
 		}
 	case "cbc":
-		if cr.k1, err = aes.NewCipher(vk); err != nil {
+		if cr.cbc, err = aes.NewCipher(key); err != nil {
 			return nil, err
 		}
 	default:
-		return nil, fmt.Errorf("crypter: unsupported mode %s", cr.mode)
+		return nil, fmt.Errorf("crypter: unsupported mode %s", parts[1])
 	}
-	if strings.HasPrefix(cr.iv, "essiv") {
-		h := sha256.Sum256(vk)
-		if cr.essiv, err = aes.NewCipher(h[:]); err != nil {
+	switch parts[2] {
+	case "plain64":
+	case "plain":
+		cr.iv.Plain32 = true
+	case "essiv:sha256":
+		h := sha256.Sum256(key)
+		if cr.iv.ESSIV, err = aes.NewCipher(h[:]); err != nil {
 			return nil, err
 		}
+	default:
+		return nil, fmt.Errorf("crypter: unsupported IV %s", parts[2])
+	}
+	if cr.xts != nil && cr.iv.ESSIV != nil {
+		return nil, fmt.Errorf("crypter: XTS with ESSIV isn't supported")
 	}
 	return cr, nil
 }
 
-func (cr *Crypter) ivFor(off int64) [16]byte {
-	n := uint64(off / 512)
-	if cr.iv == "plain" {
-		n &= 0xffffffff
-	}
-	var iv [16]byte
-	binary.LittleEndian.PutUint64(iv[:], n)
-	if cr.essiv != nil {
-		cr.essiv.Encrypt(iv[:], iv[:])
-	}
-	return iv
+// NewCrypter returns a crypter for the container's cipher and volume key.
+func (c *Container) NewCrypter() (*Crypter, error) {
+	return NewSectorCipher(c.Format.Cipher, c.VolumeKey, c.Sector)
 }
 
-// mul2 multiplies an XTS tweak by x in GF(2^128) (little-endian convention, IEEE P1619).
-func mul2(t *[16]byte) {
-	carry := t[15] >> 7
-	for i := 15; i > 0; i-- {
-		t[i] = t[i]<<1 | t[i-1]>>7
+func (cr *Crypter) ivNumber(ivSector uint64) uint64 {
+	if cr.iv.Plain32 {
+		return ivSector & 0xffffffff
 	}
-	t[0] = t[0]<<1 ^ carry*0x87
+	return ivSector
 }
 
-func (cr *Crypter) xts(dst, src []byte, iv [16]byte, encrypt bool) {
-	var t [16]byte
-	cr.k2.Encrypt(t[:], iv[:])
-	var x [16]byte
-	for i := 0; i < len(src); i += 16 {
-		for j := 0; j < 16; j++ {
-			x[j] = src[i+j] ^ t[j]
+// CryptSector de- or encrypts one encryption sector whose IV sector (in 512-byte units, any
+// iv_tweak included) is ivSector.
+func (cr *Crypter) CryptSector(dst, src []byte, ivSector uint64, encrypt bool) {
+	n := cr.ivNumber(ivSector)
+	switch {
+	case cr.xts != nil && encrypt:
+		cr.xts.Encrypt(dst, src, n)
+	case cr.xts != nil:
+		cr.xts.Decrypt(dst, src, n)
+	default:
+		var iv [16]byte
+		binary.LittleEndian.PutUint64(iv[:], n)
+		if cr.iv.ESSIV != nil {
+			cr.iv.ESSIV.Encrypt(iv[:], iv[:])
 		}
 		if encrypt {
-			cr.k1.Encrypt(x[:], x[:])
+			cipher.NewCBCEncrypter(cr.cbc, iv[:]).CryptBlocks(dst, src)
 		} else {
-			cr.k1.Decrypt(x[:], x[:])
+			cipher.NewCBCDecrypter(cr.cbc, iv[:]).CryptBlocks(dst, src)
 		}
-		for j := 0; j < 16; j++ {
-			dst[i+j] = x[j] ^ t[j]
-		}
-		mul2(&t)
 	}
 }
 
 // Crypt de- or encrypts data, which sits at byte off of the payload (both multiples of the
 // encryption sector size).
 func (cr *Crypter) Crypt(off int64, data []byte, encrypt bool) ([]byte, error) {
+	return cr.CryptTweaked(off, 0, data, encrypt)
+}
+
+// CryptTweaked is Crypt with a LUKS2 iv_tweak (added to every IV sector).
+func (cr *Crypter) CryptTweaked(off int64, ivTweak uint64, data []byte, encrypt bool) ([]byte, error) {
 	if off%int64(cr.sector) != 0 || len(data)%cr.sector != 0 {
 		return nil, fmt.Errorf("crypter: %d+%d isn't sector-aligned", off, len(data))
 	}
 	out := make([]byte, len(data))
 	for i := 0; i < len(data); i += cr.sector {
-		iv := cr.ivFor(off + int64(i))
-		blk, o := data[i:i+cr.sector], out[i:i+cr.sector]
-		switch {
-		case cr.mode == "xts":
-			cr.xts(o, blk, iv, encrypt)
-		case encrypt:
-			cipher.NewCBCEncrypter(cr.k1, iv[:]).CryptBlocks(o, blk)
-		default:
-			cipher.NewCBCDecrypter(cr.k1, iv[:]).CryptBlocks(o, blk)
-		}
+		cr.CryptSector(out[i:i+cr.sector], data[i:i+cr.sector], uint64(off+int64(i))/512+ivTweak, encrypt)
 	}
 	return out, nil
 }

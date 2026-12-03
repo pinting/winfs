@@ -23,6 +23,9 @@ Not included
   winfstest and WinFsp's fsx port from secfs.test (BSD-style licence; fsx: APSL-2.0).
   None of them is part of winvol.
 
+* The Go module golang.org/x/crypto (BSD-3-Clause) is downloaded by the Go toolchain
+  (tests/go.mod, pinned in tests/go.sum) and not included.
+
 
 ===============================================================================
 

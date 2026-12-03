@@ -38,8 +38,8 @@ powers off or panics (the harness decides what happens next) and logs guest erro
 stopped, so test disks can be plugged in before the firmware runs (resuming from
 hibernation).
 
-`vm/vm_ctl.py` (QMP, keys, screenshots), `vm/winrm_exec.py` (PowerShell in the guest) and
-`vm/kvm_audit.py` (can the host run the VM) control it by hand.
+`build/wlvm` (`tests/cmd/wlvm`) controls the VM by hand: PowerShell in the guest, QMP,
+keys, screenshots, the host audit.
 
 ## 3. Components
 
@@ -100,12 +100,16 @@ driver log shows no self-test failure or leak, and no crash dump appeared.
 | Package | Role |
 |---|---|
 | `cmd/wltest` | the command line: selection (`--layer`, `--fs`, `--stack`, `--only`, `--skip`), `list`, `run`, `deploy`, `--verifier` |
+| `cmd/wlvm` | the VM by hand: `wlvm ps` (PowerShell in the guest), `status`, `key`/`type`, `screen` (screendump + OCR), `powerdown`, `audit` (the host can run the VM and build) |
+| `cmd/unitgen` | the unit tests' inputs: sector-cipher vectors, the driver's self-test vectors, the cryptsetup-made LUKS images and their manifest |
+| `cmd/srcpatch` | adapts downloaded third-party sources (winfstest, WinFsp's fsx) to MinGW-w64 and Python 3 |
 | `internal/harness` | test registry, expansion over file systems and stacks, the test context (`Ctx`: images, disks, guest commands, checks that fail the test), `Volume` (the stack abstraction), the runner (cleanup, leak and crash checks, results.json), deploy, Driver Verifier |
 | `internal/vm` | the VM: QEMU lifecycle over QMP, boot recovery, hot-plug of USB/NVMe disks, power cuts, hibernation, memory dumps; the guest over WinRM (PowerShell, winluks.exe, processes, files, hashes, crash dumps) |
 | `internal/winrm` | a WS-Management client (shells, commands, chunked stdin, streamed output) and PowerShell on top |
 | `internal/qmp` | QEMU's machine protocol |
+| `internal/kvmaudit` | runs a tiny real-mode guest on /dev/kvm; checks the host's tools and firmware |
 | `internal/nbdcache` | an NBD disk with a volatile write cache, for power cuts that really lose unflushed writes |
-| `internal/luks` | containers made by cryptsetup, decrypted by cryptsetup, header surgery, volume keys, the host's own sector crypto (checked against cryptsetup), key search in memory dumps |
+| `internal/luks` | containers made by cryptsetup, decrypted by cryptsetup, header surgery, volume keys, the host's sector crypto (Go's AES, golang.org/x/crypto's XTS; checked against cryptsetup), key search in memory dumps |
 | `internal/fs` | the file systems under test: host tools (make, check, read), layout checks, chkdsk tolerances, capabilities |
 | `internal/pattern` | blktest's data pattern and schedule, fsx's journal model (bit-compatible with the guest tools) |
 | `internal/image` | sparse images, regions, GPT/MBR disks, file trees |

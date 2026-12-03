@@ -4,21 +4,24 @@
 # Host-side unit tests: crypto engine KATs/oracle vectors and libluks against real
 # cryptsetup-made images.
 #
-# Needs: gcc, cryptsetup, python3 with the 'cryptography' package
-# (PYTHON=/path/to/python to choose the interpreter).
+# Needs: gcc, go, cryptsetup, mkfs.{ntfs,exfat,vfat,ext4}, sgdisk, sfdisk. The inputs (vectors,
+# images) come from tests/cmd/unitgen.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC="$(cd "$HERE/../../luks/src" && pwd)"
-PYTHON="${PYTHON:-python3}"
 WORK="${WORK:-$(mktemp -d)}"
 mkdir -p "$WORK"
 INC="-I$SRC/common -I$SRC/lib -I$SRC/lib/argon2"
 ARGON2="$SRC/lib/argon2/argon2.c $SRC/lib/argon2/core.c $SRC/lib/argon2/encoding.c $SRC/lib/argon2/opt.c $SRC/lib/argon2/thread.c $SRC/lib/argon2/blake2/blake2b.c"
 LIB="$SRC/lib/luks_af.c $SRC/lib/luks_hash.c $SRC/lib/luks_header.c $SRC/lib/luks_json.c $SRC/lib/luks_util.c $SRC/common/luks_crypto.c $SRC/common/sha256.c"
 
-"$PYTHON" "$HERE/gen_crypto_vectors.py" > "$WORK/vectors.txt"
-"$PYTHON" "$HERE/gen_luks_images.py" "$WORK/images"
+(cd "$HERE/.." && go build -o "$WORK/unitgen" ./cmd/unitgen)
+"$WORK/unitgen" crypto-vectors > "$WORK/vectors.txt"
+"$WORK/unitgen" luks-images "$WORK/images"
+# the driver's self-test vectors are committed: they must be what unitgen makes
+"$WORK/unitgen" selftest | diff -u "$SRC/common/luks_selftest_vectors.h" - >/dev/null || {
+    echo "luks/src/common/luks_selftest_vectors.h is stale: tests/cmd/unitgen selftest > luks/src/common/luks_selftest_vectors.h" >&2; exit 1; }
 
 # Sanitizer build, then the release build's -O3 without sanitizers: UBSan's
 # instrumentation hides optimizer-exploited UB (the old sha256.c schedule bug).

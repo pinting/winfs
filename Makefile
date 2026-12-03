@@ -21,10 +21,11 @@ ISO ?= $(CURDIR)/windows.iso
 TEST_FLAGS ?=
 
 VM := $(CURDIR)/vm
-VMCTL := /usr/bin/python3 vm/vm_ctl.py
-PS := /usr/bin/python3 vm/winrm_exec.py
-AUDIT := /usr/bin/python3 vm/kvm_audit.py
-GO_TOOLS := build/wltest
+WLVM := $(CURDIR)/build/wlvm
+VMCTL := $(WLVM)
+PS := $(WLVM) ps
+AUDIT := $(WLVM) audit
+GO_TOOLS := build/wltest build/wlvm
 
 # QEMU: q35 with KVM, OVMF, a TPM 2.0 (swtpm), an xHCI controller and PCIe root ports for hot-plugged
 # test disks, S3/S4; QMP on vm/qmp.sock; WinRM, RDP and VNC on 127.0.0.1 only.
@@ -83,10 +84,10 @@ build: $(GO_TOOLS)
 	cmake --build build/guest
 
 $(GO_TOOLS) &: $(shell find tests -name '*.go') tests/go.mod
-	cd tests && go vet ./... && go build -o ../build/ ./cmd/wltest
+	cd tests && go vet ./... && go build -o ../build/ ./cmd/wltest ./cmd/wlvm
 
 check:
-	PYTHON=/usr/bin/python3 WORK=$(CURDIR)/build/host_tests bash tests/unit/run_host_tests.sh
+	WORK=$(CURDIR)/build/host_tests bash tests/unit/run_host_tests.sh
 	(cd tests && go test ./...)
 
 test: build $(VM)/.setup_done
@@ -94,7 +95,7 @@ test: build $(VM)/.setup_done
 
 setup: $(VM)/.setup_done
 
-$(VM)/.setup_done:
+$(VM)/.setup_done: | $(WLVM)
 	$(AUDIT) >/dev/null
 	[ -f "$(ISO)" ] || { echo "$(ISO) not found: put a Windows 11 ISO there or set ISO=" >&2; exit 1; }
 	$(stop_vm)
@@ -125,7 +126,7 @@ start: $(VM)/.setup_done
 	$(call qemu,$(OVMF).fd)
 	echo "VM started: VNC 127.0.0.1:5900, RDP 127.0.0.1:3389, WinRM 127.0.0.1:5985"
 
-stop:
+stop: | $(WLVM)
 	$(stop_vm)
 	stop_vm
 

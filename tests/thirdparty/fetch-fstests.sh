@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: LGPL-2.1-or-later
 # Copyright (C) 2026 Dénes Tornyi
-# Fetches the third-party file system test suites that T23 runs on a WinLUKS volume, into
+# Fetches the third-party file system test suites that F15 runs on a WinLUKS volume, into
 # build/fstests. None of them is part of winvol; each is pinned by its hash.
 #
 #   winfsp-tests   WinFsp's test suite (external mode: tests the file system of the current
@@ -9,11 +9,11 @@
 #                  taken from the WinFsp installer; the WinFsp driver isn't needed.
 #   winfstest      black-box Win32 file system tests from billziss-gh/secfs.test (BSD-style
 #                  licence), built here with MinGW-w64. Its harness is Python 2: it gets a
-#                  mechanical port to Python 3, and the Windows embeddable Python runs it.
+#                  mechanical port to Python 3 (tests/cmd/srcpatch), and the Windows embeddable Python runs it.
 #   fsx            the Windows port of Apple's fsx in the same repository (what WinFsp's CI
 #                  runs), built here with MinGW-w64 (APSL 2.0).
 #
-# Needs curl, msitools (msiextract), 7z and x86_64-w64-mingw32-gcc.
+# Needs curl, msitools (msiextract), 7z, go and x86_64-w64-mingw32-gcc.
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
@@ -55,42 +55,8 @@ rm -rf "$OUT/winfstest" "$OUT/fsx" "$OUT/src"
 mkdir -p "$OUT/src" "$OUT/winfstest"
 tar xzf "$DL/secfs.tar.gz" -C "$OUT/src" --strip-components=1
 W="$OUT/src/winfstest"
-python3 - "$W" <<'EOF'
-import os, re, sys
-w = sys.argv[1]
-
-# MinGW-w64: MSVC's L#x token pasting, wcstoull, error names its winerror.h lacks
-c = open(os.path.join(w, "winfstest.c")).read()
-c = c.replace("{ L#n,", "{ WL_WIDEN(#n),")
-c = c.replace("#define SYM(n)", "#define WL_WIDEN2(x) L##x\n#define WL_WIDEN(x) WL_WIDEN2(x)\n#define SYM(n)", 1)
-c = re.sub(r"\bwcstoull\(", "_wcstoui64(", c)
-open(os.path.join(w, "winfstest.c"), "w").write(c)
-hdr = open("/usr/x86_64-w64-mingw32/include/winerror.h", errors="replace").read()
-defined = set(re.findall(r"#define\s+(\w+)", hdr))
-lines = [l for l in open(os.path.join(w, "winerror.i")).read().splitlines()
-         if not (re.search(r"ERR\((\w+)\)", l) and re.search(r"ERR\((\w+)\)", l).group(1) not in defined)]
-open(os.path.join(w, "winerror.i"), "w").write("\n".join(lines) + "\n")
-
-# Python 2 -> 3, for the few constructs the harness and the tests use
-def port(text):
-    text = re.sub(r'^(\s*)print >>sys\.stderr, (.*)$', r'\1print(\2, file=sys.stderr)', text, flags=re.M)
-    text = re.sub(r'^(\s*)print >>sys\.stderr$', r'\1print(file=sys.stderr)', text, flags=re.M)
-    text = re.sub(r'^(\s*)print (.+)$', r'\1print(\2)', text, flags=re.M)
-    text = re.sub(r'except (\w+(?:\.\w+)*), (\w+):', r'except \1 as \2:', text)
-    text = re.sub(r'\bxrange\(', 'range(', text)
-    return text
-p = os.path.join(w, "winfstest.py")
-t = port(open(p).read())
-t = t.replace("stdin=subprocess.PIPE, stdout=subprocess.PIPE)",
-              "stdin=subprocess.PIPE, stdout=subprocess.PIPE, universal_newlines=True)")
-open(p, "w").write(t)
-for d, _, files in os.walk(os.path.join(w, "t")):
-    for f in files:
-        if f.endswith(".t"):
-            p = os.path.join(d, f)
-            t = port(open(p).read())
-            open(p, "w").write(t)
-EOF
+go -C tests build -o "../$OUT/srcpatch" ./cmd/srcpatch
+"$OUT/srcpatch" winfstest "$W" /usr/x86_64-w64-mingw32/include/winerror.h
 cat > "$OUT/src/winfstest_mingw.h" <<'EOF'
 /* For building winfstest with MinGW-w64: what MSVC's SDK headers give it. */
 #include <windows.h>
@@ -114,22 +80,9 @@ typedef struct _REPARSE_DATA_BUFFER {
     };
 } REPARSE_DATA_BUFFER, *PREPARSE_DATA_BUFFER;
 EOF
-# fsx: MinGW-w64 has getopt_long and _crt_signal_t's equivalent; UCRT's internal errno
-# mapping isn't exported (only error messages use it)
+# fsx: MinGW-w64's signal type, no UCRT errno mapping (tests/cmd/srcpatch)
 F="$OUT/src/fstools/src/fsx"
-python3 - "$F/fsx.c" <<'PYEOF'
-import sys
-p = sys.argv[1]
-s = open(p).read()
-for old, new in (("(_crt_signal_t)func", "(__p_sig_fn_t)func"),
-                 ("\tvoid __cdecl __acrt_errno_map_os_error(unsigned long const oserrno);\n"
-                  "\t__acrt_errno_map_os_error(0 == err ? GetLastError() : err);", "\t(void)err;\n\terrno = EIO;"),
-                 ("static inline int getopt_long(int argc, char **argv, char *optstring,\n"
-                  "    const struct option *longopts, int *longindex)\n{\n    return getopt(argc, argv, optstring);\n}\n", "")):
-    assert s.count(old) == 1, old
-    s = s.replace(old, new)
-open(p, "w").write(s)
-PYEOF
+"$OUT/srcpatch" fsx "$F/fsx.c"
 cat > "$F/mingw_shim.c" <<'CEOF'
 #include <errno.h>
 long random(void);
@@ -144,7 +97,7 @@ x86_64-w64-mingw32-gcc -O2 -municode -include "$OUT/src/winfstest_mingw.h" -I"$W
     "$W/winfstest.c" -lntdll
 cp "$W/winfstest.py" "$W/License" "$OUT/winfstest/"
 cp -r "$W/t" "$OUT/winfstest/"
-rm -rf "$OUT/src"
+rm -rf "$OUT/src" "$OUT/srcpatch"
 
 # the Windows embeddable Python that runs winfstest's tests
 rm -rf "$OUT/python"

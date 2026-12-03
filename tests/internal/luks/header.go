@@ -53,33 +53,61 @@ func HeaderSize(path string) (int64, error) {
 // RewriteJSON applies edit to the JSON metadata of both LUKS2 headers and bumps their
 // sequence numbers.
 func RewriteJSON(path string, edit func(md map[string]any)) error {
+	return Rewrite(path, Rewriting{Edit: edit})
+}
+
+// Rewriting says how Rewrite changes LUKS2 headers.
+type Rewriting struct {
+	Edit      func(md map[string]any) // changes the metadata
+	Raw       []byte                  // or: the JSON area's new text, verbatim (may be invalid JSON)
+	Secondary bool                    // only the secondary header (an interrupted update)
+	SeqBump   uint64                  // added to the sequence number (default 1)
+	Label     *string                 // a new label in the binary header
+}
+
+// Rewrite rewrites the JSON area (and maybe the label) of LUKS2 headers, with valid checksums.
+func Rewrite(path string, r Rewriting) error {
 	size, err := HeaderSize(path)
 	if err != nil {
 		return err
 	}
-	for _, off := range []int64{0, size} {
+	if r.SeqBump == 0 {
+		r.SeqBump = 1
+	}
+	offs := []int64{0, size}
+	if r.Secondary {
+		offs = offs[1:]
+	}
+	for _, off := range offs {
 		area, err := readHdr(path, off)
 		if err != nil {
 			return err
 		}
-		text := area[4096:]
-		if i := bytes.IndexByte(text, 0); i >= 0 {
-			text = text[:i]
+		out := r.Raw
+		if out == nil {
+			text := area[4096:]
+			if i := bytes.IndexByte(text, 0); i >= 0 {
+				text = text[:i]
+			}
+			var md map[string]any
+			if err := json.Unmarshal(text, &md); err != nil {
+				return fmt.Errorf("%s: header at %d: %w", path, off, err)
+			}
+			if r.Edit != nil {
+				r.Edit(md)
+			}
+			out, _ = json.Marshal(md)
 		}
-		var md map[string]any
-		if err := json.Unmarshal(text, &md); err != nil {
-			return fmt.Errorf("%s: header at %d: %w", path, off, err)
-		}
-		edit(md)
-		out, _ := json.Marshal(md)
 		if int64(len(out)) >= size-4096 {
 			return fmt.Errorf("rewritten JSON too big")
 		}
 		copy(area[4096:], out)
-		for i := 4096 + len(out); i < len(area); i++ {
-			area[i] = 0
+		clear(area[4096+len(out):])
+		binary.BigEndian.PutUint64(area[16:24], binary.BigEndian.Uint64(area[16:24])+r.SeqBump)
+		if r.Label != nil {
+			clear(area[24:72])
+			copy(area[24:72], *r.Label)
 		}
-		binary.BigEndian.PutUint64(area[16:24], binary.BigEndian.Uint64(area[16:24])+1)
 		if err := writeHdr(path, off, area); err != nil {
 			return err
 		}
@@ -124,7 +152,7 @@ func VolumeKeyOf(path string, pass []byte, header string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	m := regexp.MustCompile(`MK dump:\s*((?:[0-9a-f]{2}\s+)+)`).FindStringSubmatch(r.Output() + "\n")
+	m := regexp.MustCompile(`(?:MK|Volume key) dump:\s*((?:[0-9a-f]{2}\s+)+)`).FindStringSubmatch(r.Output() + "\n")
 	if m == nil {
 		return nil, fmt.Errorf("no volume key in cryptsetup's output:\n%s", r.Output())
 	}

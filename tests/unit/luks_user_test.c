@@ -5,7 +5,7 @@
  *
  * Build and run on the Linux host: see run_host_tests.sh. Known-answer tests
  * for the hashes, PBKDF2, base64 and JSON, then every image listed in the
- * manifest made by gen_luks_images.py (real cryptsetup headers). */
+ * manifest made by tests/cmd/unitgen (real cryptsetup headers). */
 
 #include "luks_user.h"
 #include "luks_crypto.h"

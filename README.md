@@ -28,14 +28,15 @@ describes the environment and every test.
 git clone --recursive git@github.com:pinting/winvol.git && cd winvol
 sudo apt-get install -y qemu-system-x86 qemu-utils ovmf swtpm swtpm-tools xorriso \
   gcc-mingw-w64-x86-64 cmake ninja-build osslsigncode openssl cryptsetup ntfs-3g exfatprogs \
-  dosfstools fdisk gdisk 7zip golang-go python3-numpy python3-winrm python3-cryptography
+  dosfstools fdisk gdisk 7zip msitools golang-go
 make setup      # installs Windows from ./windows.iso (ISO=...) into vm/; FORCE=1 reinstalls
 ```
 
 ## Usage
 
 ```bash
-make build      # luks/dist: the driver and its CLI; build/guest: the guest tools; build/wltest
+make build      # luks/dist: the driver and its CLI; build/guest: the guest tools;
+                # build/wltest, build/wlvm
 make check      # host tests: the C unit tests and the harness' own
 make test       # the integration tests in the VM: the LUKS layer and NTFS on WinLUKS
 make test TEST_FLAGS="--layer luks"                          # the LUKS layer only
@@ -48,9 +49,9 @@ make stop       # shuts it down
 make clean
 ```
 
-`build/wltest list` shows what a selection runs. `vm/winrm_exec.py "<command>"` runs
-PowerShell in the guest; `vm/vm_ctl.py` shows the VM's state, presses keys and takes
-screenshots.
+`build/wltest list` shows what a selection runs. `build/wlvm ps "<command>"` runs
+PowerShell in the guest; `build/wlvm` also shows the VM's state, presses keys, takes
+screenshots and powers the VM down (`build/wlvm --help`).
 
 The VM's administrator is `admin` (password `KvmTest123!`); WinRM listens on
 127.0.0.1:5985, RDP on 127.0.0.1:3389 and VNC on 127.0.0.1:5900.

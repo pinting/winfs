@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Copyright (C) 2026 Dénes Tornyi
+
+// Command wlvm controls the Windows 11 test VM: PowerShell in the guest over WinRM, QEMU
+// over QMP (state, keys, screenshots, power), and the host audit.
+//
+//	wlvm ps [--wait N] [SCRIPT]    run PowerShell in the guest (--wait: until WinRM answers)
+//	wlvm status | kvm              QEMU's run state, KVM acceleration
+//	wlvm key [QCODE] | combo QCODE...  | type TEXT
+//	wlvm screen [--out F] [--no-ocr]   screendump (and OCR with tesseract)
+//	wlvm powerdown | quit
+//	wlvm audit                     /dev/kvm runs guest code; tools and firmware installed
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+	"unicode"
+
+	"winvol.test/internal/kvmaudit"
+	"winvol.test/internal/qmp"
+	"winvol.test/internal/winrm"
+)
+
+const usage = `usage: wlvm [--sock QMP_SOCKET] COMMAND [ARGS]
+
+  ps [--wait N] [SCRIPT]       run PowerShell in the guest (SCRIPT "-" reads stdin); --wait N
+                               first waits up to N seconds for WinRM to answer
+  status | kvm                 QEMU's run state | KVM acceleration
+  key [QCODE]                  press a key (default spc)
+  combo QCODE...               press keys together (e.g. ctrl alt delete)
+  type TEXT                    type text (US layout)
+  screen [--out F] [--no-ocr]  save a screendump (PPM) and OCR it with tesseract
+  powerdown | quit             ACPI power button | stop QEMU at once
+  audit                        check /dev/kvm and the host's tools and firmware
+`
+
+var (
+	endpoint = envOr("WLVM_ENDPOINT", "http://127.0.0.1:5985/wsman")
+	user     = envOr("WLVM_USER", "admin")
+	password = envOr("WLVM_PASSWORD", "KvmTest123!")
+)
+
+func envOr(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
+}
+
+func main() {
+	exe, _ := os.Executable()
+	defSock := filepath.Join(filepath.Dir(exe), "..", "vm", "qmp.sock")
+	sock := flag.String("sock", defSock, "QEMU's QMP socket")
+	flag.Usage = func() { fmt.Fprint(os.Stderr, usage) }
+	flag.Parse()
+	if flag.NArg() == 0 {
+		flag.Usage()
+		os.Exit(2)
+	}
+	code, err := run(*sock, flag.Arg(0), flag.Args()[1:])
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "wlvm:", err)
+		if code == 0 {
+			code = 1
+		}
+	}
+	os.Exit(code)
+}
+
+func run(sock, cmd string, args []string) (int, error) {
+	switch cmd {
+	case "ps":
+		return ps(args)
+	case "audit":
+		failures := kvmaudit.Audit(os.Stdout)
+		if len(failures) > 0 {
+			fmt.Fprintln(os.Stderr, "\naudit FAILED:")
+			for _, f := range failures {
+				fmt.Fprintln(os.Stderr, "  -", f)
+			}
+			return 1, nil
+		}
+		fmt.Println("audit passed")
+		return 0, nil
+	case "status":
+		return 0, printQMP(sock, "query-status", nil)
+	case "kvm":
+		return 0, printQMP(sock, "query-kvm", nil)
+	case "powerdown":
+		return 0, printQMP(sock, "system_powerdown", nil)
+	case "quit":
+		return 0, printQMP(sock, "quit", nil)
+	case "key":
+		k := "spc"
+		if len(args) > 0 {
+			k = args[0]
+		}
+		return 0, sendKeys(sock, k)
+	case "combo":
+		if len(args) == 0 {
+			return 2, errors.New("combo needs key codes")
+		}
+		return 0, sendKeys(sock, args...)
+	case "type":
+		if len(args) != 1 {
+			return 2, errors.New("type needs one argument")
+		}
+		return 0, typeText(sock, args[0])
+	case "screen":
+		return 0, screen(sock, args)
+	}
+	return 2, fmt.Errorf("unknown command %q (wlvm --help)", cmd)
+}
+
+func ps(args []string) (int, error) {
+	fs := flag.NewFlagSet("ps", flag.ContinueOnError)
+	wait := fs.Int("wait", 0, "wait up to N seconds for WinRM to answer")
+	timeout := fs.Duration("timeout", 30*time.Minute, "how long the script may run")
+	if err := fs.Parse(args); err != nil {
+		return 2, err
+	}
+	c := winrm.New(endpoint, user, password)
+	if *wait > 0 {
+		if !waitWinRM(c, time.Duration(*wait)*time.Second) {
+			return 1, fmt.Errorf("WinRM didn't answer within %ds", *wait)
+		}
+		if fs.NArg() == 0 {
+			return 0, nil
+		}
+	}
+	if fs.NArg() != 1 {
+		return 2, errors.New("ps needs a script (or --wait)")
+	}
+	script := fs.Arg(0)
+	if script == "-" {
+		b, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			return 1, err
+		}
+		script = string(b)
+	}
+	res, err := c.PowerShell(script, *timeout)
+	os.Stdout.WriteString(res.Stdout)
+	os.Stderr.WriteString(res.Stderr)
+	return res.Code, err
+}
+
+// waitWinRM polls until a trivial script runs (each attempt bounded: a booting guest may
+// accept the connection and not answer).
+func waitWinRM(c *winrm.Client, limit time.Duration) bool {
+	deadline := time.Now().Add(limit)
+	for time.Now().Before(deadline) {
+		done := make(chan bool, 1)
+		go func() {
+			res, err := c.PowerShell("Write-Output WINRM_OK", 10*time.Second)
+			done <- err == nil && res.Code == 0 && strings.Contains(res.Stdout, "WINRM_OK")
+		}()
+		select {
+		case ok := <-done:
+			if ok {
+				return true
+			}
+		case <-time.After(15 * time.Second):
+		}
+		time.Sleep(2 * time.Second)
+	}
+	return false
+}
+
+func printQMP(sock, name string, args qmp.Args) error {
+	if _, err := os.Stat(sock); err != nil {
+		return fmt.Errorf("QMP socket %s not found (is the VM running?)", sock)
+	}
+	var out any
+	if err := qmp.Call(sock, name, args, &out); err != nil {
+		return err
+	}
+	b, _ := json.MarshalIndent(out, "", "  ")
+	fmt.Println(string(b))
+	return nil
+}
+
+func sendKeys(sock string, codes ...string) error {
+	keys := make([]map[string]string, len(codes))
+	for i, k := range codes {
+		keys[i] = map[string]string{"type": "qcode", "data": k}
+	}
+	return qmp.Call(sock, "send-key", qmp.Args{"keys": keys}, nil)
+}
+
+// qcodes of the US layout's punctuation: the key, and whether it is shifted.
+var punct = map[rune]struct {
+	code  string
+	shift bool
+}{
+	' ': {"spc", false}, '\n': {"ret", false}, '\t': {"tab", false},
+	'-': {"minus", false}, '_': {"minus", true}, '=': {"equal", false}, '+': {"equal", true},
+	'[': {"bracket_left", false}, '{': {"bracket_left", true}, ']': {"bracket_right", false}, '}': {"bracket_right", true},
+	';': {"semicolon", false}, ':': {"semicolon", true}, '\'': {"apostrophe", false}, '"': {"apostrophe", true},
+	',': {"comma", false}, '<': {"comma", true}, '.': {"dot", false}, '>': {"dot", true},
+	'/': {"slash", false}, '?': {"slash", true}, '\\': {"backslash", false}, '|': {"backslash", true},
+	'`': {"grave_accent", false}, '~': {"grave_accent", true},
+	'!': {"1", true}, '@': {"2", true}, '#': {"3", true}, '$': {"4", true}, '%': {"5", true},
+	'^': {"6", true}, '&': {"7", true}, '*': {"8", true}, '(': {"9", true}, ')': {"0", true},
+}
+
+func typeText(sock, text string) error {
+	// one session for the whole text: QEMU serves one QMP client at a time
+	q, err := qmp.Dial(sock)
+	if err != nil {
+		return err
+	}
+	defer q.Close()
+	for _, r := range text {
+		var codes []string
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+			codes = []string{string(r)}
+		case r >= 'A' && r <= 'Z':
+			codes = []string{"shift", string(unicode.ToLower(r))}
+		default:
+			p, ok := punct[r]
+			if !ok {
+				return fmt.Errorf("can't type %q", r)
+			}
+			codes = []string{p.code}
+			if p.shift {
+				codes = []string{"shift", p.code}
+			}
+		}
+		keys := make([]map[string]string, len(codes))
+		for i, k := range codes {
+			keys[i] = map[string]string{"type": "qcode", "data": k}
+		}
+		if _, err := q.Cmd("send-key", qmp.Args{"keys": keys}); err != nil {
+			return err
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	fmt.Printf("typed %d characters\n", len([]rune(text)))
+	return nil
+}
+
+func screen(sock string, args []string) error {
+	fs := flag.NewFlagSet("screen", flag.ContinueOnError)
+	out := fs.String("out", filepath.Join(os.TempDir(), "vm_screen.ppm"), "where to save the screendump")
+	noOCR := fs.Bool("no-ocr", false, "don't run tesseract")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	abs, _ := filepath.Abs(*out)
+	if err := qmp.Call(sock, "screendump", qmp.Args{"filename": abs}, nil); err != nil {
+		return err
+	}
+	st, err := os.Stat(abs)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("saved screendump: %s (%d bytes)\n", abs, st.Size())
+	if *noOCR {
+		return nil
+	}
+	text, err := exec.Command("tesseract", abs, "stdout", "--psm", "6").Output()
+	if err != nil {
+		return fmt.Errorf("tesseract: %w", err)
+	}
+	fmt.Println("--- OCR ---")
+	fmt.Println(strings.TrimSpace(string(text)))
+	return nil
+}

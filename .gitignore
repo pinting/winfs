@@ -3,7 +3,6 @@
 # the VM's disks, firmware variables, TPM state, logs and sockets
 /vm/*
 !/vm/unattend_src/
-!/vm/*.py
 # build outputs and test work directories
 /build/
 __pycache__/

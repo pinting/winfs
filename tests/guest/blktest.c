@@ -44,7 +44,7 @@
  *
  * <device> is \\.\X: or \\?\GLOBALROOT\Device\WinLuksVolumeN. It is locked and dismounted first.
  * Exit code 0 means success; anything else is a failure, explained on stdout.
- * The generators must stay in sync with winluks_testlib.py. */
+ * The generators must stay in sync with tests/internal/pattern. */
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -215,7 +215,7 @@ static void fill_extent(uint8_t* buf, uint64_t first_unit, uint64_t n, uint32_t 
         fill_unit(seed, first_unit + i, gen, (uint64_t*)(buf + i * UNIT));
 }
 
-/* ---- the schedule (see blk_replay() in winluks_testlib.py) ---- */
+/* ---- the schedule (see Replay() in tests/internal/pattern) ---- */
 
 static bool range_busy(uint64_t start, uint32_t count) {
     for (uint32_t i = 0; i < count; i++)
