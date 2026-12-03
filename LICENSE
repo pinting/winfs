@@ -17,6 +17,12 @@ Not included
 * QEMU, swtpm, OVMF, cryptsetup, ntfs-3g, exfatprogs, 7-Zip and the other host tools are
   used as external programs. The Windows installation image is the user's own.
 
+* Some tests run third-party test suites that the scripts in tests/thirdparty download
+  into build/ when first needed, each file checked against a pinned hash: IfsTest and
+  DiskIO from Microsoft's Windows Hardware Lab Kit, winfsp-tests (GPL-3.0), and
+  winfstest and WinFsp's fsx port from secfs.test (BSD-style licence; fsx: APSL-2.0).
+  None of them is part of winvol.
+
 
 ===============================================================================
 

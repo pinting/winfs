@@ -30,6 +30,14 @@
  *   blktest info <device>
  *       Prints the size and sector size.
  *
+ *   blktest bench <device> <MiB> <block KiB> <queue depth> [random]
+ *       Writes, then reads, the first <MiB> MiB in <block KiB> requests with <queue depth> in
+ *       flight (sequentially, or at random block-aligned offsets) and prints MB/s. Destroys data.
+ *
+ *   blktest region <device> <seed> <gen> write|check <offset> <length>
+ *       Writes (and flushes), or checks, generation <gen> over the bytes [offset, offset+length)
+ *       only, with no model of the rest of the device: for devices too big for "run" (TiBs).
+ *
  * <device> is \\.\X: or \\?\GLOBALROOT\Device\WinLuksVolumeN. It is locked and dismounted first.
  * Exit code 0 means success; anything else is a failure, explained on stdout.
  * The generators must stay in sync with winluks_testlib.py. */
@@ -333,11 +341,14 @@ static void open_device(const wchar_t* path) {
     if (dev == INVALID_HANDLE_VALUE)
         die("open device");
 
-    // lock + dismount whatever file system is there: the device is ours alone
-    if (!DeviceIoControl(dev, FSCTL_LOCK_VOLUME, NULL, 0, NULL, 0, &ret, NULL))
-        die("FSCTL_LOCK_VOLUME");
-    if (!DeviceIoControl(dev, FSCTL_DISMOUNT_VOLUME, NULL, 0, NULL, 0, &ret, NULL))
-        die("FSCTL_DISMOUNT_VOLUME");
+    // lock + dismount whatever file system is there: the device is ours alone (a whole disk,
+    // \\.\PhysicalDriveN, used for benchmark comparisons, has no volume to lock)
+    if (!wcsstr(path, L"PhysicalDrive")) {
+        if (!DeviceIoControl(dev, FSCTL_LOCK_VOLUME, NULL, 0, NULL, 0, &ret, NULL))
+            die("FSCTL_LOCK_VOLUME");
+        if (!DeviceIoControl(dev, FSCTL_DISMOUNT_VOLUME, NULL, 0, NULL, 0, &ret, NULL))
+            die("FSCTL_DISMOUNT_VOLUME");
+    }
     DeviceIoControl(dev, FSCTL_ALLOW_EXTENDED_DASD_IO, NULL, 0, NULL, 0, &ret, NULL);
 
     if (!DeviceIoControl(dev, IOCTL_DISK_GET_DRIVE_GEOMETRY, NULL, 0, &g, sizeof(g), &ret, NULL))
@@ -660,6 +671,143 @@ static int do_edge(const wchar_t* path) {
     return bad ? 1 : 0;
 }
 
+static int do_region(const wchar_t* path, uint64_t gen, bool write, uint64_t off, uint64_t len) {
+    const DWORD chunk = 1 << 20;
+    uint8_t* buf;
+    uint64_t exp[UNIT / 8];
+    HANDLE ev;
+
+    open_device(path);
+    printf("INFO %llu bytes, %lu-byte sectors\n", (unsigned long long)dev_size, sector_size);
+
+    if (len == 0 || off % sector_size || len % sector_size || off + len < off || off + len > dev_size) {
+        printf("FATAL region %llu+%llu doesn't fit the device\n", (unsigned long long)off, (unsigned long long)len);
+        return 2;
+    }
+
+    buf = VirtualAlloc(NULL, chunk, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!buf || !ev)
+        die("alloc");
+
+    for (uint64_t pos = off; pos < off + len; pos += chunk) {
+        DWORD n = off + len - pos < chunk ? (DWORD)(off + len - pos) : chunk;
+        uint64_t first = pos / UNIT;
+
+        if (write) {
+            for (DWORD i = 0; i < n / UNIT; i++)
+                fill_unit(seed, first + i, gen, (uint64_t*)(buf + (size_t)i * UNIT));
+            if (!io(true, pos, buf, n, ev))
+                break;
+        } else {
+            if (!io(false, pos, buf, n, ev))
+                break;
+            for (DWORD i = 0; i < n / UNIT; i++) {
+                fill_unit(seed, first + i, gen, exp);
+                if (memcmp(buf + (size_t)i * UNIT, exp, UNIT))
+                    fail("unit %llu (byte %llu) differs from generation %llu\n", (unsigned long long)(first + i),
+                         (unsigned long long)((first + i) * UNIT), (unsigned long long)gen);
+            }
+        }
+    }
+
+    if (write && !failures && !FlushFileBuffers(dev))
+        fail("flush: error %lu\n", GetLastError());
+
+    printf("BLKTEST_%s failures=%ld\n", failures ? "BAD" : "OK", failures);
+    return failures ? 1 : 0;
+}
+
+// One direction of the benchmark: total bytes in blocks of bs, qd requests in flight.
+static double bench_pass(bool write, uint64_t total, DWORD bs, int qd, bool random, uint8_t* buf) {
+    OVERLAPPED* ov = calloc(qd, sizeof(OVERLAPPED));
+    bool* busy_slot = calloc(qd, sizeof(bool));
+    HANDLE* evs = calloc(qd, sizeof(HANDLE));
+    uint64_t nblocks = total / bs, issued = 0, done = 0;
+    LARGE_INTEGER f, t0, t1;
+    rng_t r;
+
+    if (!ov || !busy_slot || !evs)
+        die("alloc");
+    rng_init(&r, 12345, write ? 1 : 2);
+
+    for (int i = 0; i < qd; i++) {
+        evs[i] = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (!evs[i])
+            die("event");
+    }
+
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&t0);
+
+    while (done < nblocks) {
+        for (int i = 0; i < qd; i++) {
+            if (busy_slot[i]) {
+                DWORD got;
+
+                if (!HasOverlappedIoCompleted(&ov[i]))
+                    continue;
+                if (!GetOverlappedResult(dev, &ov[i], &got, FALSE) || got != bs)
+                    die(write ? "bench write" : "bench read");
+                busy_slot[i] = false;
+                done++;
+            }
+            if (issued < nblocks) {
+                uint64_t off = (random ? rng_next(&r) % nblocks : issued) * bs;
+                BOOL ok;
+
+                memset(&ov[i], 0, sizeof(OVERLAPPED));
+                ov[i].Offset = (DWORD)off;
+                ov[i].OffsetHigh = (DWORD)(off >> 32);
+                ov[i].hEvent = evs[i];
+                ResetEvent(evs[i]);
+                ok = write ? WriteFile(dev, buf + (size_t)i * bs, bs, NULL, &ov[i]) : ReadFile(dev, buf + (size_t)i * bs, bs, NULL, &ov[i]);
+                if (!ok && GetLastError() != ERROR_IO_PENDING)
+                    die(write ? "bench write" : "bench read");
+                busy_slot[i] = true;
+                issued++;
+            }
+        }
+        if (done < nblocks)
+            WaitForMultipleObjects(qd, evs, FALSE, 100);
+    }
+
+    if (write && !FlushFileBuffers(dev))
+        die("flush");
+    QueryPerformanceCounter(&t1);
+
+    for (int i = 0; i < qd; i++)
+        CloseHandle(evs[i]);
+    free(evs);
+    free(busy_slot);
+    free(ov);
+
+    return (double)total / 1e6 / ((double)(t1.QuadPart - t0.QuadPart) / (double)f.QuadPart);
+}
+
+static int do_bench(const wchar_t* path, uint64_t mib, DWORD kib, int qd, bool random) {
+    uint64_t total = mib << 20;
+    DWORD bs = kib << 10;
+    uint8_t* buf;
+    double w, rd;
+
+    open_device(path);
+    if (qd < 1 || qd > MAXIMUM_WAIT_OBJECTS || bs == 0 || bs % sector_size || total > dev_size || total < bs) {
+        printf("FATAL bad benchmark parameters\n");
+        return 2;
+    }
+    buf = VirtualAlloc(NULL, (size_t)bs * qd, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!buf)
+        die("alloc");
+    for (size_t i = 0; i < (size_t)bs * qd / 8; i++)
+        ((uint64_t*)buf)[i] = i * 0x9E3779B97F4A7C15ULL;
+
+    w = bench_pass(true, total, bs, qd, random, buf);
+    rd = bench_pass(false, total, bs, qd, random, buf);
+    printf("BENCH %s %lu KiB QD%d: write %.0f MB/s, read %.0f MB/s\n", random ? "random" : "sequential", kib, qd, w, rd);
+    return 0;
+}
+
 int wmain(int argc, wchar_t** argv) {
     setvbuf(stdout, NULL, _IOFBF, 1 << 16);
     InitializeCriticalSection(&print_lock);
@@ -700,6 +848,16 @@ int wmain(int argc, wchar_t** argv) {
         open_device(argv[2]);
         printf("SIZE %llu SECTOR %lu\n", (unsigned long long)dev_size, sector_size);
         return 0;
+    }
+
+    if ((argc == 6 || argc == 7) && !wcscmp(argv[1], L"bench"))
+        return do_bench(argv[2], _wcstoui64(argv[3], NULL, 10), (DWORD)wcstoul(argv[4], NULL, 10), (int)wcstol(argv[5], NULL, 10),
+                        argc == 7 && !wcscmp(argv[6], L"random"));
+
+    if (argc == 8 && !wcscmp(argv[1], L"region") && (!wcscmp(argv[5], L"write") || !wcscmp(argv[5], L"check"))) {
+        seed = _wcstoui64(argv[3], NULL, 10);
+        return do_region(argv[2], _wcstoui64(argv[4], NULL, 10), !wcscmp(argv[5], L"write"), _wcstoui64(argv[6], NULL, 10),
+                         _wcstoui64(argv[7], NULL, 10));
     }
 
     printf("usage: see the comment at the top of blktest.c\n");

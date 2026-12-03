@@ -36,6 +36,7 @@ WORK = os.path.join(ROOT, "build", "winluks-test")
 GUEST_DIR = r"C:\winluks"
 MiB = 1024 * 1024
 GiB = 1024 * MiB
+TiB = 1024 * GiB
 _M64 = (1 << 64) - 1
 
 
@@ -480,10 +481,11 @@ class Container:
     def total_size(self):
         return self.data_offset + self.payload_size
 
-    def create(self, plain_image=None):
+    def create(self, plain_image=None, vk=None):
         cipher = _arg(self.fmt_args, "--cipher")
         key_bits = int(_arg(self.fmt_args, "--key-size"))
-        vk = os.urandom(key_bits // 8)
+        vk = vk or os.urandom(key_bits // 8)
+        self.vk = vk                    # for decrypt_region()
         vkfile = self.path + ".vk"
         with open(vkfile, "wb") as f:
             f.write(vk)
@@ -539,6 +541,53 @@ class Container:
         copy_region(tmp, 0, plain_image, 0, self.payload_size, create=True)
         os.unlink(tmp)
         os.unlink(hdr)
+
+    def decrypt_region(self, offset, length, disk=None, base=0):
+        with open(disk or self.path, "rb") as f:
+            f.seek(base + self.data_offset + offset)
+            data = f.read(length)
+        assert len(data) == length
+        return self._crypt_region(offset, data, False)
+
+    def encrypt_region(self, offset, plaintext):
+        """Encrypts plaintext into the payload at offset (the inverse of decrypt_region)."""
+        data = self._crypt_region(offset, plaintext, True)
+        with open(self.path, "r+b") as f:
+            f.seek(self.data_offset + offset)
+            f.write(data)
+
+    def _crypt_region(self, offset, data, encrypt):
+        """De- or encrypts payload bytes at offset with OpenSSL (Python cryptography), for
+        containers too big for cryptsetup's whole-payload decryption. The IV rules are dm-crypt's:
+        the IV sector counts 512-byte units from the start of the payload (also with bigger
+        encryption sectors); plain64 is that number, little-endian, in 16 bytes; plain truncates
+        it to 32 bits; essiv:sha256 encrypts it with AES under SHA-256(volume key). check_oracle()
+        compares this against cryptsetup."""
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        import hashlib as _h
+        cipher = _arg(self.fmt_args, "--cipher")
+        _, mode, iv = cipher.split("-", 2)          # aes-xts-plain64, aes-cbc-essiv:sha256, ...
+        length = len(data)
+        assert cipher.startswith("aes-") and offset % self.sector == 0 and length % self.sector == 0
+        out = bytearray()
+        essiv = None
+        if iv.startswith("essiv"):
+            essiv = Cipher(algorithms.AES(_h.sha256(self.vk).digest()), modes.ECB()).encryptor()
+        for i in range(0, length, self.sector):
+            n = (offset + i) // 512
+            if iv == "plain":
+                n &= 0xffffffff
+            ivb = n.to_bytes(16, "little")
+            blk = data[i:i + self.sector]
+            if mode == "xts":
+                c = Cipher(algorithms.AES(self.vk), modes.XTS(ivb))
+            elif mode == "cbc":
+                c = Cipher(algorithms.AES(self.vk), modes.CBC(essiv.update(ivb) if essiv else ivb))
+            else:
+                raise ValueError(cipher)
+            d = c.encryptor() if encrypt else c.decryptor()
+            out += d.update(blk) + d.finalize()
+        return bytes(out)
 
 
 # ---- LUKS2 header surgery (as in tests/unit/gen_luks_images.py) ----
@@ -820,6 +869,41 @@ class QMP:
         self.s.close()
 
 
+def volume_key(image, pw, header=None):
+    """A LUKS container's volume key, as cryptsetup recovers it with the passphrase."""
+    args = ["cryptsetup", "luksDump", "--dump-volume-key", "--batch-mode", "--key-file", "-"]
+    if header:
+        args += ["--header", header]
+    r = subprocess.run(args + [image], input=pw.encode(), stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, check=True)
+    text = r.stdout.decode()
+    m = re.search(r"MK dump:\s*((?:[0-9a-f]{2}\s+)+)", text + "\n")
+    if not m:
+        raise RuntimeError("no volume key in cryptsetup's output:\n" + text)
+    return bytes.fromhex("".join(m.group(1).split()))
+
+
+def find_keys(dump, keys, context=None):
+    """{name: [(piece, offset)]} of the 16-byte pieces of each key found in a memory dump
+    (piece k = key bytes 16k..16k+15). AES key schedules start with the key itself, so a
+    schedule in memory is found too. context: a list that gets a hex dump around each find."""
+    import mmap
+    found = {}
+    with open(dump, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
+        for name, key in keys.items():
+            for i in range(0, len(key) - 15, 16):
+                piece = key[i:i + 16]
+                pos = m.find(piece)
+                while pos != -1 and len(found.get(name, [])) < 16:
+                    found.setdefault(name, []).append((i // 16, pos))
+                    if context is not None and len(context) < 8:
+                        a = max(0, (pos & ~15) - 96)
+                        rows = [f"  {a + j:#012x}: {m[a + j:a + j + 16].hex(' ')}" for j in range(0, 224, 16)]
+                        context.append(f"{name} piece {i // 16} at {pos:#x}:\n" + "\n".join(rows))
+                    pos = m.find(piece, pos + 1)
+    return found
+
+
 def qmp(name, **args):
     q = QMP()
     try:
@@ -940,8 +1024,23 @@ class VM:
         except Exception:
             pass
         time.sleep(20)
-        if not self.wait(timeout):
-            raise RuntimeError("VM didn't come back after a reboot: " + self.diagnose("reboot"))
+        if self.wait_boot(timeout):
+            return
+        # After many warm resets in one QEMU process the emulated TPM can leave Windows Boot
+        # Manager unable to unlock the BitLocker system disk (0xc000000f, before any driver of
+        # ours runs). A fresh QEMU and TPM emulator cure it; the test disks are plugged back in.
+        shot = self.diagnose("reboot")
+        self.boot_recoveries.append("QEMU and swtpm restarted: the boot manager couldn't start Windows after a reboot")
+        disks = dict(self.usb_args)
+        self._quit_qemu()
+        self.usb.clear()
+        self.usb_args.clear()
+        self.nvme_ports.clear()
+        run(["make", "-s", "-C", ROOT, "start"])
+        if not self.wait_boot(timeout):
+            raise RuntimeError(f"VM didn't come back after a reboot ({shot}), nor after restarting QEMU: " + self.diagnose("reboot2"))
+        for ident, (image, kw) in disks.items():
+            self.attach(ident, image, **kw)
 
     def power_cut(self, cache_disks=(), seed=0, p=0.5, timeout=900):
         """A power cut of the whole machine: the volatile-cache disks lose (some of) their
@@ -1032,17 +1131,30 @@ class VM:
         if not self.wait(timeout):
             raise RuntimeError("the guest didn't wake up: " + self.diagnose("wake"))
 
-    def hibernate(self, keep=None, while_off=None, timeout=900):
+    def dump_ram(self, path):
+        """Writes the guest's physical memory to path (an ELF core; the guest is paused meanwhile)."""
+        if os.path.exists(path):
+            os.unlink(path)
+        qmp("dump-guest-memory", paging=False, protocol="file:" + os.path.abspath(path))
+        return path
+
+    def hibernate(self, keep=None, while_off=None, timeout=900, cmd="shutdown.exe /h", at_poweroff=None):
         """Hibernation (S4): Windows saves its memory to hiberfil.sys and powers off. QEMU, paused
         at the power-off, is quit and while_off() runs (the machine is off: images can be read on
         the host). QEMU starts again paused, the test disks in keep (default: all) are plugged in
         before the firmware runs, like disks that stayed connected, and Windows resumes.
         Returns {ident: (image, attach arguments)} of the disks left out."""
-        self.spawn("shutdown.exe /h")
+        self.spawn(cmd)
         st = self.wait_status(("shutdown",), 900)
         if st != "shutdown":
             raise RuntimeError(f"the guest didn't hibernate (QEMU status {st}): " + self.diagnose("hibernate"))
-        log("guest hibernated (S4) and powered off")
+        log(f"guest hibernated (S4) and powered off ({cmd})")
+        failure = None
+        if at_poweroff:
+            try:
+                at_poweroff()           # QEMU still holds the guest's memory
+            except Exception as e:      # resume anyway, so the test can clean up; report it afterwards
+                failure = e
         disks = dict(self.usb_args)
         self._quit_qemu()
         self.usb.clear()
@@ -1061,6 +1173,8 @@ class VM:
         qmp("cont")
         if not self.wait_boot(timeout):
             raise RuntimeError("the guest didn't resume from hibernation: " + self.diagnose("resume"))
+        if failure:
+            raise failure
         return {i: d for i, d in disks.items() if i not in keep}
 
     def wait_boot(self, timeout=900):
@@ -1149,8 +1263,8 @@ class VM:
             raise RuntimeError(f"PowerShell failed ({code}):\n{script[:3000]}\n--- stdout ---\n{out[-4000:]}\n--- stderr ---\n{err[-4000:]}")
         return code, out, err
 
-    def winluks(self, args, passphrase=None, timeout=600, check=False):
-        """Runs winluks.exe; passphrase (str) is piped on stdin (one line)."""
+    def winluks(self, args, passphrase=None, timeout=600, check=False, env=None):
+        """Runs winluks.exe; passphrase (str) is piped on stdin (one line); env: {name: value}."""
         if passphrase is not None:
             esc = passphrase.replace("'", "''")
             # PowerShell 5.1 pipes to native programs in ASCII unless told otherwise
@@ -1160,6 +1274,8 @@ class VM:
         else:
             script = f"$out = & '{GUEST_DIR}\\winluks.exe' {args} 2>&1\n"
         script = "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false\n" + script
+        for k, v in (env or {}).items():
+            script = f"$env:{k} = '{v}'\n" + script
         script += "$rc = $LASTEXITCODE\n$out | ForEach-Object { \"$_\" }\nWrite-Output \"WINLUKS_RC=$rc\"\n"
         code, out, err = self.ps(script, timeout=timeout)
         m = re.search(r"WINLUKS_RC=(-?\d+)", out)

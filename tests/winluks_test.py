@@ -339,7 +339,7 @@ def host_verify_ntfs(c, expected, ignore=("tree_extra",)):
     expect(not probs, f"{c.name}: files read on the host differ: {probs[:10]}")
 
 
-def host_verify_exfat(c, expected):
+def host_verify_exfat(c, expected, ignore=()):
     out = os.path.join(WORK, c.name + "_dec.img")
     c.decrypt_to(out)
     ok, txt = exfat_check(out)
@@ -351,7 +351,7 @@ def host_verify_exfat(c, expected):
         fs.close()
     os.unlink(out)
     got = {k: v for k, v in got.items() if not k.startswith("System Volume Information")}
-    probs = compare_trees(expected, got)
+    probs = compare_trees(expected, got, ignore=ignore)
     expect(not probs, f"{c.name}: files read on the host differ: {probs[:10]}")
 
 
@@ -1361,9 +1361,13 @@ def run_tests(vm, selected, args, label=""):
     return results
 
 
-def verifier(vm, on, flags=None):
+def verifier(vm, on, flags=None, faults=None):
     if on:
-        vm.ps(f"verifier /flags {flags} /driver winluks.sys", timeout=120)
+        # faults: the low resources simulation's probability (1/10000), pool tags, applications and
+        # minutes after boot before the first deliberate failure (the default delay is longer than a
+        # short test takes). One command: /faults alone resets the flags, /flags alone the faults.
+        extra = f" /faults {faults}" if faults else ""
+        vm.ps(f"verifier /flags {flags}{extra} /driver winluks.sys", timeout=120)
     else:
         vm.ps("verifier /reset", timeout=120)
     vm.reboot()
@@ -1391,11 +1395,22 @@ def volume_states(status_text):
     return res
 
 
-@test("T19", "sleep and hibernation with open volumes: S3 and S4 under file I/O with the disks connected; everything written "
-      "before hibernation is on the disk while the machine is off; a disk removed while hibernated goes away cleanly",
+POWER_KEY = r"HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power"
+
+
+def set_hiberboot(vm, on):
+    vm.ps(f"Set-ItemProperty -LiteralPath '{POWER_KEY}' -Name HiberbootEnabled -Type DWord -Value {1 if on else 0}", timeout=120,
+          check=True)
+
+
+@test("T19", "hibernation fail-safes: no opens while fast startup is on; before hibernation (also fast startup's hybrid "
+      "shutdown) every volume is flushed, dismounted and its key wiped: not in memory when the machine is off, file "
+      "systems complete and clean on the disk; Windows resumes; the containers reopen intact",
       reboots=True, verifier=False)
 def t19(ctx):
     vm = ctx.vm
+    code, out, _ = vm.ps(f"(Get-ItemProperty -LiteralPath '{POWER_KEY}').HiberbootEnabled", timeout=120)
+    hiberboot_before = out.strip() != "0"
     code, out, _ = vm.ps("powercfg /hibernate on 2>&1 | Out-String; powercfg /a 2>&1 | Out-String -Width 200", timeout=300)
     avail = out.split("not available")[0]
     expect("Hibernate" in avail, f"the VM offers no hibernation (make start enables S4 in QEMU):\n{out}")
@@ -1407,10 +1422,11 @@ def t19(ctx):
         t19_run(ctx, s3)
     finally:
         try:
-            # hibernation off again: with it, Fast Startup turns other tests' shutdowns into hibernations
+            # hibernation off again (without it fast startup is off too), the setting as it was
             vm.ps("powercfg /hibernate off", timeout=300)
+            set_hiberboot(vm, hiberboot_before)
         except Exception as e:
-            log(f"couldn't turn hibernation off again: {e!r}")
+            log(f"couldn't restore the power settings: {e!r}")
 
 
 def t19_run(ctx, s3):
@@ -1422,90 +1438,421 @@ def t19_run(ctx, s3):
     cx = ctx.container("t19_exfat", luks1("aes-xts-plain64", 512), 160 * MiB)
     ctx.protect("t19 ntfs", cn.path)
     ctx.protect("t19 exfat", cx.path)
+    keys = {"t19_ntfs": volume_key(cn.path, PW), "t19_exfat": volume_key(cx.path, PW)}
     nn = ctx.attach("t19n", cn.path, nvme=True)     # an internal disk
     nx = ctx.attach("t19x", cx.path)                # a USB disk
     ln, lx = ctx.letter(), ctx.letter()
+    bugchecks = vm.bugchecks()
+    dump = os.path.join(WORK, "t19_ram.elf")
+
+    ctxdump = []
+
+    def keys_in_memory(when):
+        vm.dump_ram(dump)
+        try:
+            del ctxdump[:]
+            return find_keys(dump, keys, ctxdump)
+        finally:
+            os.unlink(dump)
+
+
+    # 1. fast startup on (Windows' default) with hibernation available: opens are refused,
+    #    by the CLI before it asks for the passphrase, and by the driver itself
+    set_hiberboot(vm, True)
+    rc, out = vm.winluks(f"open disk{nn} --letter {ln}", passphrase=PW)
+    expect(rc == 5 and "fast startup is on" in out and "Enter passphrase" not in out,
+           f"open with fast startup on: exit code {rc}, expected 5 and the fast startup message:\n{out}")
+    rc, out = vm.winluks(f"open disk{nn} --letter {ln}", passphrase=PW, env={"WINLUKS_TEST_SKIP_POWER_CHECK": "1"})
+    expect(rc == 5 and "fast startup is on" in out,
+           f"the driver opened a container with fast startup on: exit code {rc}:\n{out}")
+    expect("no containers are open" in ctx.status(), "a volume is open after the refusals")
+    found = keys_in_memory("refused opens")
+    expect(not found, f"the volume key of the refused open is still in memory: {found}\n" + "\n".join(ctxdump))
+
+    # 2. fast startup off: opens work
+    set_hiberboot(vm, False)
     ctx.open(f"disk{nn}", PW, f"--letter {ln}")
     ctx.open(f"disk{nx}", PW, f"--letter {lx}")
     vm.ps(f"format {ln}: /FS:NTFS /Q /Y; format {lx}: /FS:exFAT /Q /Y", timeout=900)
-    ctx.copy_tree(ln)
-    ctx.copy_tree(lx)
-    bugchecks = vm.bugchecks()
 
     def boot_time():
         code, out, _ = vm.ps("(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString('o')", timeout=120)
         return out.strip()
 
-    def fsx_start(name, seed, ops):
-        vm.ps(f"Remove-Item {GUEST_DIR}\\t19_{name}_out.txt, {GUEST_DIR}\\t19_{name}_model.bin -ErrorAction SilentlyContinue")
-        return ctx.spawn_tool(f"{GUEST_DIR}\\fsx.exe fsx {ln}:\\{name}.bin {seed} {ops} 16777216 {GUEST_DIR}\\t19_{name}_model.bin",
-                              f"{GUEST_DIR}\\t19_{name}_out.txt")
-
-    def fsx_check(name, pid):
-        ctx.wait_pids([pid], 3600)
-        out = ctx.guest_text(f"{GUEST_DIR}\\t19_{name}_out.txt")
-        expect("FSX_OK" in out and
-               ctx.sha(f"{ln}:\\{name}.bin") == ctx.sha(f"{GUEST_DIR}\\t19_{name}_model.bin"),
-               f"fsx across the sleep failed:\n{out[-2000:]}")
-
-    def check_volumes(when, letters):
-        st = volume_states(ctx.status())
-        for l in letters:
-            expect(st.get(l) == "active", f"{l}: not active after {when}: {st}")
-        for l in letters:
-            expect(not compare_trees(tree, vm.guest_tree_hashes(f"{l}:\\tree")), f"{l}: files differ after {when}")
-
-    # 1. sleep (S3) while fsx runs on the NTFS volume
-    if s3:
-        pid = fsx_start("fsx1", ctx.seed + 1, 6000)
+    def load_and_files(tag):
+        """Files written just before the transition (nobody flushes them) and an fsx run on
+        each volume while it happens: the closing has to flush the one and cut off the other."""
+        ctx.copy_tree(ln, tag)
+        ctx.copy_tree(lx, tag)
+        text = f"written just before {tag}"
+        vm.ps(f"[IO.File]::WriteAllText('{ln}:\\{tag}.txt', '{text}'); [IO.File]::WriteAllText('{lx}:\\{tag}.txt', '{text}')")
+        pids = []
+        for l in (ln, lx):
+            vm.ps(f"Remove-Item {GUEST_DIR}\\t19_{l}_out.txt -ErrorAction SilentlyContinue")
+            pids.append(ctx.spawn_tool(f"{GUEST_DIR}\\fsx.exe fsx {l}:\\fsx_{tag}.bin {ctx.seed} 1000000 8388608 {GUEST_DIR}\\t19_{l}_model.bin",
+                                       f"{GUEST_DIR}\\t19_{l}_out.txt"))
         time.sleep(15)
-        expect(vm.alive(pid), "fsx ended before the sleep")
-        vm.suspend(seconds=20)
-        check_volumes("waking from sleep", (ln, lx))
-        fsx_check("fsx1", pid)
-        log("S3: volumes active, fsx consistent across the sleep")
+        for pid in pids:
+            expect(vm.alive(pid), "fsx ended before the power transition")
+        return {f"{tag}/" + k: v for k, v in tree.items()}, {f"{tag}.txt": hashlib.sha256(text.encode()).hexdigest()}, pids
 
-    # 2. hibernation (S4) while fsx runs, both disks stay connected
+    # positive control: the search finds the keys of open volumes
+    found = keys_in_memory("open")
+    expect(set(found) == set(keys), f"the memory search doesn't find the keys of the open volumes ({found}): it would prove nothing")
+    log(f"volume keys found in memory while open: {', '.join(f'{k}: {len(v)} place(s)' for k, v in found.items())}")
+
+    def check_off(expected_n, expected_x, when):
+        def f():
+            found = keys_in_memory(when)
+            expect(not found, f"volume keys are still in memory at the power-off after {when}: {found}\n" + "\n".join(ctxdump))
+            log(f"{when}: no volume key in memory at the power-off")
+            host_verify_ntfs(cn, expected_n, ignore=("fsx_",))
+            host_verify_exfat(cx, expected_x, ignore=("fsx_",))
+            log(f"{when}: both file systems are clean and complete on the disks while the machine is off")
+        return f
+
+    def after_resume(when, t_boot, pids):
+        expect(boot_time() == t_boot, f"Windows booted afresh instead of resuming after {when}")
+        st = ctx.status()
+        expect("no containers are open" in st, f"volumes are open after {when}:\n{st}")
+        expect("closed before Windows went to sleep or hibernated" in st, f"status doesn't say why the volumes closed:\n{st}")
+        log_text = vm.winluks("log", timeout=120)[1]
+        expect("may write the hibernation file: closing 2 volume(s)" in log_text, f"driver log:\n{log_text[-3000:]}")
+        for pid in pids:
+            vm.kill(pid)
+        expect(vm.bugchecks() == bugchecks, f"crash dumps appeared: {vm.bugchecks()}")
+
+    def reopen(expected_n, expected_x):
+        ctx.open(f"disk{nn}", PW, f"--letter {ln}")
+        ctx.open(f"disk{nx}", PW, f"--letter {lx}")
+        for l, e in ((ln, expected_n), (lx, expected_x)):
+            got = vm.guest_tree_hashes(f"{l}:\\")
+            probs = compare_trees(e, got, ignore=("fsx_", "System Volume Information"))
+            expect(not probs, f"{l}: files differ after reopening: {probs[:10]}")
+            ctx.expect_chkdsk(l)
+
+    # 3. hibernation (S4) under load
     t_boot = boot_time()
-    pid = fsx_start("fsx2", ctx.seed + 2, 6000)
-    time.sleep(15)
-    expect(vm.alive(pid), "fsx ended before the hibernation")
-    vm.hibernate()
-    expect(boot_time() == t_boot, "Windows booted afresh instead of resuming from hibernation")
-    check_volumes("resuming from hibernation", (ln, lx))
-    fsx_check("fsx2", pid)
-    log("S4: resumed, volumes active, fsx consistent across the hibernation")
+    t1, f1, pids = load_and_files("s4")
+    en, ex = dict(t1, **f1), dict(t1, **f1)
+    vm.hibernate(at_poweroff=check_off(en, ex, "hibernation"))
+    after_resume("hibernation", t_boot, pids)
+    reopen(en, ex)
+    log("S4: volumes closed before the hibernation file was written, data complete, Windows resumed, reopened intact")
 
-    # 3. hibernation, and the USB disk is removed while the machine is off. Files written just
-    #    before (not flushed by anyone but the hibernation) must be on the disk.
-    ctx.copy_tree(lx, "tree2")
-    vm.ps(f"Set-Content -LiteralPath {ln}:\\after_s4.txt -Value 'written before the second hibernation'")
-    exp2 = dict(exp, **{"tree2/" + k: v for k, v in tree.items()})
-    left_out = vm.hibernate(keep=["t19n"], while_off=lambda: host_verify_exfat(cx, exp2))
-    expect("t19x" in left_out, "the USB disk was plugged in again")
-    expect(boot_time() == t_boot, "Windows booted afresh instead of resuming from hibernation")
-    deadline = time.time() + 60
-    while time.time() < deadline:
-        st = volume_states(ctx.status())
-        if lx not in st:
-            break
-        time.sleep(3)
-    expect(lx not in st, f"the volume of the disk removed during hibernation is still there: {st}")
-    expect(st.get(ln) == "active", f"{ln}: not active after the other disk vanished: {st}")
+    # 4. fast startup switched on while volumes are open: "shut down" is a hybrid shutdown
+    #    (a hibernation of the kernel) and must close them the same way
+    set_hiberboot(vm, True)
+    t2, f2, pids = load_and_files("hybrid")
+    en.update(t2, **f2)
+    ex.update(t2, **f2)
+    vm.hibernate(cmd="shutdown.exe /s /hybrid /t 0", at_poweroff=check_off(en, ex, "a hybrid shutdown"))
+    # Kernel-Boot event 27: boot type 0 cold boot, 1 hybrid boot (fast startup). Windows decides
+    # at boot whether it resumes the kernel; the closing was checked at the power-off above.
+    code, out, _ = vm.ps("$e = Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-Kernel-Boot'; Id=27} "
+                         "-MaxEvents 1; \"BOOTTYPE=$($e.Properties[0].Value)\"", timeout=120)
+    log(f"start after the hybrid shutdown: {'hybrid boot' if 'BOOTTYPE=1' in out else 'cold boot'} ({out.strip()})")
+    st = ctx.status()
+    expect("no containers are open" in st, f"volumes are open after the hybrid shutdown:\n{st}")
+    if "BOOTTYPE=1" in out:
+        log_text = vm.winluks("log", timeout=120)[1]
+        expect(log_text.count("may write the hibernation file: closing 2 volume(s)") >= 2,
+               f"the driver log doesn't show the volumes closed for the hybrid shutdown:\n{log_text[-3000:]}")
+    for pid in pids:
+        vm.kill(pid)
     expect(vm.bugchecks() == bugchecks, f"crash dumps appeared: {vm.bugchecks()}")
-    expect("written before" in ctx.guest_text(f"{ln}:\\after_s4.txt"), "file written before hibernation is gone")
-    ctx.expect_chkdsk(ln)
+    set_hiberboot(vm, False)
+    reopen(en, ex)
+    log("hybrid shutdown: volumes closed first, data complete, reopened intact")
 
-    # 4. the removed disk comes back: everything written before the hibernation is there
-    nx = ctx.attach("t19x", cx.path)
-    ctx.open(f"disk{nx}", PW, f"--letter {lx}")
-    expect(not compare_trees(tree, vm.guest_tree_hashes(f"{lx}:\\tree2")), "files written before hibernation differ")
-    ctx.expect_chkdsk(lx)
+    # 4b. negative control: with hibernation off nothing can reach a hibernation file, so the
+    #     driver leaves the volumes open over power transitions (with it on, it closes them
+    #     before a shutdown as well), and their keys are in memory at the power-off. That the
+    #     search finds nothing after a hibernation is the closing's doing, not the dump's.
+    vm.ps("powercfg /hibernate off", timeout=300, check=True)
+
+    def control():
+        found = keys_in_memory("ordinary shutdown")
+        expect(set(found) == set(keys), f"after an ordinary shutdown with open volumes the keys aren't in memory ({found}): "
+               "the power-off checks would prove nothing")
+        log("control: hibernation off, ordinary shutdown with open volumes: both keys are in memory at the power-off")
+    vm.hibernate(cmd="shutdown.exe /s /t 0", at_poweroff=control)
+    expect("no containers are open" in ctx.status(), "volumes are open after a restart")
+    expect(vm.bugchecks() == bugchecks, f"crash dumps appeared: {vm.bugchecks()}")
+    reopen(en, ex)
+    log("ordinary shutdown with open volumes: flushed, reopened intact")
+
+    # 5. sleep (S3), where the machine offers it: with hibernation on the volumes close (hybrid
+    #    sleep writes the hibernation file); with it off they stay open
+    if s3:
+        vm.ps("powercfg /hibernate on", timeout=300, check=True)
+        vm.suspend(seconds=20)
+        expect("no containers are open" in ctx.status(), "volumes stayed open over a sleep with hibernation on")
+        vm.ps("powercfg /hibernate off", timeout=300)
+        reopen(en, ex)
+        vm.suspend(seconds=20)
+        st = volume_states(ctx.status())
+        expect(st.get(ln) == "active" and st.get(lx) == "active", f"volumes closed over a sleep with hibernation off: {st}")
+        log("S3: volumes closed with hibernation on, kept with it off")
+
     vm.winluks("close --all", timeout=300)
     expect("no containers are open" in ctx.status(), "volumes left open")
     vm.detach_all()
-    host_verify_exfat(cx, exp2)
-    host_verify_ntfs(cn, exp, ignore=("fsx1.bin", "fsx2.bin", "after_s4.txt"))
+    host_verify_ntfs(cn, en, ignore=("fsx_",))
+    host_verify_exfat(cx, ex, ignore=("fsx_",))
+
+
+
+# ---------------------------------------------------------------------------
+# T20 disks bigger than 2 TiB
+# ---------------------------------------------------------------------------
+
+T20_CONFIGS = [
+    # name, luksFormat args, disk logical sector
+    ("l2-xts512-4k", luks2("aes-xts-plain64", 512, 4096), 512),
+    ("l2-xts256-512", luks2("aes-xts-plain64", 256, 512), 512),
+    ("l2-essiv-4k-4kn", luks2("aes-cbc-essiv:sha256", 256, 4096), 4096),
+    ("l2-xtsplain-4k", luks2("aes-xts-plain", 512, 4096), 512),      # 32-bit IVs: wrap at 2 TiB, as in dm-crypt
+    ("l1-xts512", luks1("aes-xts-plain64", 512), 512),
+]
+
+
+@test("T20", "disks bigger than 2 TiB: data around byte 4 GiB, around sector 2^32 and at the end of a 3 TiB volume is "
+      "encrypted as cryptsetup does (checked with OpenSSL); data the host wrote far out reads back; NTFS on a 3 TiB volume")
+def t20(ctx):
+    vm = ctx.vm
+    payload = 3 * TiB
+    two_tib = 1 << 41                      # 2^32 512-byte units
+    # the oracle first: on images cryptsetup encrypted, OpenSSL decryption must give the plaintext
+    # (and must not, from the wrong place: the check isn't blind)
+    for i, (name, fmt, lsec) in enumerate(T20_CONFIGS):
+        size, seed = 8 * MiB, ctx.seed + 2000 + i
+        c = ctx.pattern_container("t20o_" + name.replace("-", "_"), fmt, size, seed)
+        for off, ln in ((0, 64 * 1024), (3 * MiB, 128 * 1024), (size - 64 * 1024, 64 * 1024)):
+            expect(c.decrypt_region(off, ln) == block_pattern(seed, off // 512, [0] * (ln // 512)),
+                   f"oracle: OpenSSL disagrees with cryptsetup on {name} at {off}")
+        expect(c.decrypt_region(0, 64 * 1024, base=c.sector) != block_pattern(seed, c.sector // 512, [0] * 128),
+               f"oracle: blind on {name} (wrong IVs still decrypt)")
+        os.unlink(c.path)
+    log("oracle: OpenSSL decryption agrees with cryptsetup on every T20 configuration")
+    for i, (name, fmt, lsec) in enumerate(T20_CONFIGS):
+        seed = ctx.seed * 100 + 20 + i
+        c = ctx.container("t20_" + name.replace("-", "_"), fmt, payload)
+        ctx.protect("t20 " + name, c.path)
+        sec = c.sector
+        regions = [(0, 64 * 1024), (4 * GiB - 32 * 1024, 64 * 1024), (two_tib - 64 * 1024, 128 * 1024),
+                   (two_tib + 5 * MiB, 64 * 1024), (payload - MiB, MiB)]
+        regions = [(o - o % sec, l) for o, l in regions]
+        # the read path, independently of the write path: the host puts data far out first
+        host_off, host_len = 2 * TiB + 512 * GiB, 256 * 1024
+        c.encrypt_region(host_off, block_pattern(seed + 1, host_off // 512, [0] * (host_len // 512)))
+        n = ctx.attach("t20", c.path, sector=lsec)
+        vol, _, out = ctx.open(f"disk{n}", PW, "--no-letter")
+        if fmt[fmt.index("--cipher") + 1].endswith("-plain"):
+            expect("repeats its IVs every 2 TiB" in out, f"{name}: no warning about the IVs that repeat past 2 TiB:\n{out}")
+        st = ctx.status()
+        expect(f"({payload} bytes" in st, f"{name}: the volume should be {payload} bytes:\n{st}")
+        dev = f"\\\\?\\GLOBALROOT\\Device\\WinLuksVolume{vol}"
+        code, out, _ = vm.ps(f"& {GUEST_DIR}\\blktest.exe region '{dev}' {seed + 1} 0 check {host_off} {host_len}", timeout=600)
+        expect("BLKTEST_OK" in out, f"{name}: data the host encrypted at {host_off} reads back wrong:\n{out[-2000:]}")
+        for off, ln in regions:
+            for verb in ("write", "check"):
+                code, out, _ = vm.ps(f"& {GUEST_DIR}\\blktest.exe region '{dev}' {seed} 3 {verb} {off} {ln}", timeout=600)
+                expect("BLKTEST_OK" in out, f"{name}: region {off}+{ln} {verb} failed:\n{out[-2000:]}")
+        code, out, _ = vm.ps(f"& {GUEST_DIR}\\blktest.exe edge '{dev}'", timeout=600)
+        expect("BLKTEST_OK" in out, f"{name}: bounds checks on the 3 TiB volume failed:\n{out[-2000:]}")
+        ctx.close(str(vol))
+        vm.detach("t20")
+        got = c.decrypt_region(host_off, host_len)
+        expect(got == block_pattern(seed + 1, host_off // 512, [0] * (host_len // 512)), f"{name}: the host's data far out changed")
+        for off, ln in regions:
+            want = block_pattern(seed, off // 512, [3] * (ln // 512))
+            got = c.decrypt_region(off, ln)
+            if got != want:
+                bad = next(k for k in range(0, ln, 512) if got[k:k + 512] != want[k:k + 512])
+                raise Fail(f"{name}: region {off}+{ln} isn't encrypted as cryptsetup would: first bad unit at byte {off + bad} "
+                           f"(512-byte unit {(off + bad) // 512})")
+        if i == 0:
+            # NTFS on the 3 TiB volume; it keeps a copy of its boot sector in the volume's last sector
+            n = ctx.attach("t20", c.path, sector=lsec)
+            letter = ctx.letter()
+            ctx.open(f"disk{n}", PW, f"--letter {letter}")
+            code, fout, _ = vm.ps(f"format {letter}: /FS:NTFS /Q /Y 2>&1 | Out-String; \"RC=$LASTEXITCODE\"", timeout=1800)
+            expect("RC=0" in fout, f"{name}: format NTFS on 3 TiB failed:\n{fout[-2000:]}")
+            vm.ps(f"Set-Content -LiteralPath {letter}:\\big.txt -Value 'on a 3 TiB volume'", timeout=120)
+            ctx.expect_chkdsk(letter)
+            ctx.close(f"{letter}:")
+            vm.detach("t20")
+            boot = c.decrypt_region(0, sec)
+            backup = c.decrypt_region(payload - sec, sec)
+            expect(boot[3:11] == b"NTFS    ", f"{name}: no NTFS boot sector at the start")
+            expect(backup[:512] == boot[:512], f"{name}: the backup boot sector at the end of the 3 TiB volume isn't the boot sector")
+        ctx.done_with(c.path)
+
+
+
+# ---------------------------------------------------------------------------
+# T21 performance
+# ---------------------------------------------------------------------------
+
+BENCHES = [("sequential 1 MiB QD8", "1024 1024 8"), ("random 4 KiB QD1", "128 4 1"), ("random 4 KiB QD32", "512 4 32")]
+
+
+@test("T21", "performance: throughput through WinLUKS (AES-NI, XTS) compared with the same NVMe disk raw; logged, and "
+      "a failure only below a quarter of the raw speed")
+def t21(ctx):
+    vm = ctx.vm
+    raw_img = os.path.join(WORK, "t21_raw.img")
+    sparse_file(raw_img, 2 * GiB)
+    n = ctx.attach("t21r", raw_img, nvme=True)
+    raw = {}
+    for name, args in BENCHES:
+        code, out, _ = vm.ps(f"& {GUEST_DIR}\\blktest.exe bench \\\\.\\PhysicalDrive{n} {args}{' random' if 'random' in name else ''}",
+                             timeout=1800)
+        m = re.search(r"write (\d+) MB/s, read (\d+) MB/s", out)
+        expect(m, f"raw benchmark failed:\n{out[-1500:]}")
+        raw[name] = (int(m.group(1)), int(m.group(2)))
+    vm.detach("t21r")
+    os.unlink(raw_img)
+    c = ctx.container("t21", luks2("aes-xts-plain64", 512, 4096), 2 * GiB)
+    ctx.protect("t21", c.path)
+    n = ctx.attach("t21", c.path, nvme=True)
+    vol, _, _ = ctx.open(f"disk{n}", PW, "--no-letter")
+    dev = f"\\\\?\\GLOBALROOT\\Device\\WinLuksVolume{vol}"
+    slow = []
+    for name, args in BENCHES:
+        code, out, _ = vm.ps(f"& {GUEST_DIR}\\blktest.exe bench '{dev}' {args}{' random' if 'random' in name else ''}", timeout=1800)
+        m = re.search(r"write (\d+) MB/s, read (\d+) MB/s", out)
+        expect(m, f"benchmark through WinLUKS failed:\n{out[-1500:]}")
+        w, r = int(m.group(1)), int(m.group(2))
+        rw, rr = raw[name]
+        log(f"{name:22} raw: write {rw:5} MB/s, read {rr:5} MB/s | WinLUKS: write {w:5} MB/s ({100 * w // max(rw, 1)}%), "
+            f"read {r:5} MB/s ({100 * r // max(rr, 1)}%)")
+        if w * 4 < rw or r * 4 < rr:
+            slow.append(name)
+    ctx.close(str(vol))
+    expect(not slow, f"WinLUKS is below a quarter of the raw disk's speed: {slow}")
+
+
+
+# ---------------------------------------------------------------------------
+# Third-party file system test suites, differential: NTFS on a plain disk vs NTFS on WinLUKS
+# ---------------------------------------------------------------------------
+
+FST_GUEST = "C:\\fstests"
+
+
+def plain_ntfs_disk(ctx, ident, size, letter):
+    """A disk without encryption, NTFS on one partition at letter (the baseline)."""
+    img = os.path.join(WORK, ident + ".img")
+    sparse_file(img, size)
+    n = ctx.attach(ident, img)
+    ctx.vm.ps(f"Get-Disk -Number {n} | Initialize-Disk -PartitionStyle MBR -PassThru | "
+              f"New-Partition -UseMaximumSize -DriveLetter {letter} | "
+              "Format-Volume -FileSystem NTFS -NewFileSystemLabel BASE -Confirm:$false | Out-Null", timeout=600, check=True)
+    return img
+
+
+def fetch_suite(script, marker):
+    path = os.path.join(ROOT, "build", marker)
+    if not os.path.exists(path):
+        r = subprocess.run([os.path.join(ROOT, "tests", "thirdparty", script)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        expect(r.returncode == 0, f"{script} failed (it downloads the suite):\n{r.stdout.decode(errors='replace')[-2000:]}")
+
+
+WINFSP_TESTS_PS = r"""
+$ErrorActionPreference = 'Continue'
+$exe = '%(dir)s\winfsp\winfsp-tests-x64.exe'
+$work = '%(letter)s:\wfs'
+New-Item -ItemType Directory -Force $work | Out-Null
+$tests = & $exe --external --resilient --list
+foreach ($t in $tests) {
+  $t = $t.Trim(); if (-not $t) { continue }
+  Remove-Item -Recurse -Force "$work\*" -ErrorAction SilentlyContinue
+  $p = Start-Process -FilePath $exe -ArgumentList '--external', '--resilient', $t -WorkingDirectory $work -NoNewWindow -PassThru `
+       -RedirectStandardOutput '%(dir)s\o.txt' -RedirectStandardError '%(dir)s\e.txt'
+  if (-not $p.WaitForExit(180000)) { Stop-Process -Id $p.Id -Force; "RESULT $t TIMEOUT"; continue }
+  $o = (Get-Content '%(dir)s\o.txt' -Raw) + (Get-Content '%(dir)s\e.txt' -Raw)
+  if ($p.ExitCode -eq 0 -and $o -match 'COMPLETE') { "RESULT $t OK" } else { "RESULT $t FAIL " + ($o -replace '\s+', ' ').Substring(0, [Math]::Min(300, ($o -replace '\s+', ' ').Length)) }
+}
+"DONE"
+"""
+
+WINFSTEST_PS = r"""
+$ErrorActionPreference = 'Continue'
+$work = '%(letter)s:\wft'
+New-Item -ItemType Directory -Force $work | Out-Null
+Set-Location $work
+$root = '%(dir)s\winfstest\t'
+foreach ($f in Get-ChildItem $root -Recurse -Filter *.t | Sort-Object FullName) {
+  $rel = $f.FullName.Substring($root.Length + 1).Replace('\', '/')
+  $out = & '%(dir)s\python\python.exe' $f.FullName 2>&1
+  foreach ($l in $out) {
+    if ("$l" -match '^(not )?ok (\d+)(.*)$') { "TAP $rel $($Matches[2]) $(if ($Matches[1]) { 'FAIL' } else { 'OK' })$($Matches[3])" }
+  }
+  "FILE $rel $LASTEXITCODE"
+}
+"DONE"
+"""
+
+
+def run_suite(vm, script, letter):
+    code, out, err = vm.ps(script % {"dir": FST_GUEST, "letter": letter}, timeout=7200)
+    expect("DONE" in out, f"the suite didn't finish on {letter}:\n{out[-2000:]}\n{err[-1000:]}")
+    return out
+
+
+@test("T23", "winfsp-tests and winfstest (third-party Win32/NT file system suites) on NTFS on a WinLUKS volume, compared "
+      "test by test with NTFS on a plain disk: nothing that passes on the plain disk may fail on WinLUKS; chkdsk and the "
+      "host find the volume consistent afterwards")
+def t23(ctx):
+    vm = ctx.vm
+    fetch_suite("fetch-fstests.sh", "fstests/winfstest/winfstest.exe")
+    vm.push_tree(os.path.join(ROOT, "build", "fstests"), FST_GUEST)
+    # the embeddable Python only searches the paths its ._pth file lists
+    vm.ps(f"$pth = Get-ChildItem '{FST_GUEST}\\python\\python3*._pth' | Select-Object -First 1; "
+          f"Add-Content -LiteralPath $pth.FullName -Value '{FST_GUEST}\\winfstest'", check=True)
+    lb, lw = ctx.letter(), ctx.letter()
+    base_img = plain_ntfs_disk(ctx, "t23b", 1 * GiB, lb)
+    c = ctx.container("t23", luks2(), 1 * GiB)
+    ctx.protect("t23", c.path)
+    n = ctx.attach("t23w", c.path)
+    ctx.open(f"disk{n}", PW, f"--letter {lw}")
+    vm.ps(f"format {lw}: /FS:NTFS /Q /Y /V:WINLUKS", timeout=900, check=True)
+
+    def results(out, kind):
+        res = {}
+        if kind == "winfsp":
+            for m in re.finditer(r"^RESULT (\S+) (OK|FAIL|TIMEOUT)(.*)$", out, re.M):
+                res[m.group(1)] = (m.group(2), m.group(3).strip())
+        else:
+            for m in re.finditer(r"^TAP (\S+) (\d+) (OK|FAIL)(.*)$", out, re.M):
+                res[f"{m.group(1)}#{m.group(2)}"] = (m.group(3), m.group(4).strip())
+        return res
+
+    problems = []
+    for kind, script in (("winfsp", WINFSP_TESTS_PS), ("winfstest", WINFSTEST_PS)):
+        base = results(run_suite(vm, script, lb), kind)
+        mine = results(run_suite(vm, script, lw), kind)
+        ok_base = {k for k, v in base.items() if v[0] == "OK"}
+        ok_mine = {k for k, v in mine.items() if v[0] == "OK"}
+        expect(len(ok_base) >= 50, f"{kind}: only {len(ok_base)} tests pass on the plain disk: the comparison would prove little")
+        regress = sorted(ok_base - ok_mine)
+        log(f"{kind}: {len(base)} tests; plain NTFS passes {len(ok_base)}, WinLUKS NTFS passes {len(ok_mine)}; "
+            f"passing on plain only: {len(regress)}, on WinLUKS only: {len(ok_mine - ok_base)}")
+        for k in regress:
+            problems.append(f"{kind} {k}: plain {base[k][0]}, WinLUKS {mine.get(k, ('missing', ''))[0]} {mine.get(k, ('', ''))[1][:200]}")
+
+    ctx.expect_chkdsk(lw)
+    ctx.close(f"{lw}:")
+    vm.detach_all()
+    os.unlink(base_img)
+    out = os.path.join(WORK, "t23_dec.img")
+    c.decrypt_to(out)
+    ok, txt = ntfs_check(out)
+    os.unlink(out)
+    expect(ok, f"ntfsfix -n finds the WinLUKS volume's NTFS damaged after the suites:\n{txt[-2000:]}")
+    expect(not problems, "tests that pass on a plain disk fail on WinLUKS:\n" + "\n".join(problems[:40]))
 
 
 def main():
@@ -1545,7 +1892,7 @@ def main():
         verifier(vm, True, "0x209BB")
         results = run_tests(vm, [t for t in selected if t["verifier"]], args, "+verifier")
         # randomized low-resources simulation: failures are allowed, crashes aren't
-        verifier(vm, True, "0x209BF")
+        verifier(vm, True, "0x209BF", faults="200 '\"\"' '\"\"' 1")
         results += run_lowres(vm, args)
         verifier(vm, False)
     else:
@@ -1555,42 +1902,119 @@ def main():
     for r in results:
         log(f"{r['test']:14} {r['status']:5} {r['seconds']:5} s  {r['title']}")
     bad = [r for r in results if r["status"] != "PASS"]
+    for r in bad:
+        if r.get("message"):
+            log(f"{r['test']}: {r['message'][-3000:]}")
     log(f"{len(results) - len(bad)}/{len(results)} passed in {(time.time() - t0) / 60:.0f} min; results in {RESULTS}")
     return 1 if bad else 0
 
 
+def lowres_failed_count(vm):
+    """Driver Verifier's count of allocations it failed on purpose (low resources simulation)."""
+    code, out, _ = vm.ps("verifier /query | Out-String -Width 200", timeout=120)
+    m = re.search(r"allocations failed deliberately\s*:\s*(\d+)", out, re.I)
+    if not m:
+        log("verifier /query (no deliberate-failure counter found):\n" + out[-3000:])
+    return (int(m.group(1)) if m else None), out
+
+
 def run_lowres(vm, args):
     """Under the low-resources simulation allocations fail at random: opens may fail and I/O
-    may return errors, but nothing may crash, hang or corrupt what was written successfully."""
+    may return errors, but nothing may crash, hang or corrupt what was written successfully.
+    The pass counts only if the simulation really failed allocations in the driver."""
     ctx = Ctx(vm, args.seed)
     t0 = time.time()
     status, msg = "PASS", ""
     dumps_before = set(vm.bugchecks())
+    time.sleep(90)                          # the simulation's delay after boot (1 minute) is over
     try:
         c = ctx.ntfs_container("lowres", luks2(), 128 * MiB, {"x.bin": gen_bytes(1, 1, 1 << 20)})
         ctx.protect("lowres", c.path)
         n = ctx.attach("lowres", c.path)
-        opened = 0
-        for i in range(25):
+        hx = hashlib.sha256(gen_bytes(1, 1, 1 << 20)).hexdigest()
+        opened = forced = verified = 0
+        expect_w = None
+        reasons = {}
+        for i in range(60):
             rc, out = vm.winluks(f"open disk{n} --letter P", passphrase=PW, timeout=300)
-            if rc == 0:
-                opened += 1
-                vm.ps("Get-ChildItem P:\\ | Out-Null; $b = New-Object byte[] 1048576; [IO.File]::WriteAllBytes('P:\\w.bin', $b); "
-                      "Remove-Item P:\\w.bin", timeout=300)
-                vm.winluks("close P: --force", timeout=300)
-        log(f"low resources: {opened}/25 opens succeeded")
+            if rc != 0:
+                why = (out.strip().splitlines() or ["(no output)"])[-1][:160]
+                reasons[why] = reasons.get(why, 0) + 1
+                if "in use" in why:
+                    # nothing of ours may hold the disk when no container is open
+                    st = ctx.status()
+                    if "no containers are open" in st:
+                        raise Fail(f"round {i}: the disk is held although no container is open (a leaked handle):\n{out}")
+                continue
+            if "as P:" not in out:
+                raise Fail(f"round {i}: the open succeeded without the drive letter it was asked for:\n{out}")
+            opened += 1
+            # What an earlier round wrote and flushed successfully must read back exactly now,
+            # after a close and reopen (so from the disk, through the decryption): even after a
+            # forced close, and while allocations keep failing. Reads may fail; never be wrong.
+            code, out, _ = vm.ps(
+                "$ErrorActionPreference = 'Stop'\n"
+                "function Get-Sha($p) { $h = [Security.Cryptography.SHA256]::Create(); "
+                "[BitConverter]::ToString($h.ComputeHash([IO.File]::ReadAllBytes($p))).Replace('-', '').ToLower() }\n"
+                "try { \"X=$(Get-Sha 'P:\\x.bin')\" } catch { \"XFAIL: $($_.Exception.Message)\" }\n"
+                "try { \"W=$(Get-Sha 'P:\\w.bin')\" } catch { \"WFAIL: $($_.Exception.Message)\" }\n"
+                "$b = New-Object byte[] 4194304; (New-Object Random " + str(i) + ").NextBytes($b)\n"
+                "try {\n"
+                "  $fs = New-Object IO.FileStream('P:\\w.bin', 'Create', 'Write', 'None')\n"
+                "  try { $fs.Write($b, 0, $b.Length); $fs.Flush($true) } finally { $fs.Dispose() }\n"
+                "  \"WRITTEN=$([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($b)).Replace('-', '').ToLower())\"\n"
+                "} catch { \"WRITEFAIL: $($_.Exception.Message)\" }", timeout=300)
+            m = re.search(r"X=([0-9a-f]{64})", out)
+            if m and m.group(1) != hx:
+                raise Fail(f"x.bin reads back wrong under low resources (round {i})\n{out}")
+            m = re.search(r"W=([0-9a-f]{64})", out)
+            if m and expect_w and m.group(1) != expect_w:
+                raise Fail(f"w.bin, written and flushed in an earlier round, reads back different (round {i})\n{out}")
+            if m and expect_w:
+                verified += 1
+            if expect_w and re.search(r"WFAIL: .*(Could not find|cannot find)", out):
+                raise Fail(f"w.bin, written and flushed in an earlier round, is gone after the reopen (round {i})\n{out}")
+            for k in ("XFAIL", "WFAIL", "WRITEFAIL"):
+                for line in re.findall(k + r": (.*)", out):
+                    reasons[f"{k}: {line.strip()[:120]}"] = reasons.get(f"{k}: {line.strip()[:120]}", 0) + 1
+            m = re.search(r"WRITTEN=([0-9a-f]{64})", out)
+            # a failed write leaves w.bin in an unknown state: nothing to expect then
+            expect_w = m.group(1) if m else None
+            holder = vm.hold_open("P:\\held.txt", seconds=600) if i % 4 == 3 else None
+            # a close can fail under the simulation (the container then stays open, which is
+            # safe); retry as a user would, until it is closed
+            for attempt in range(30):
+                rc, cout = vm.winluks("close P: --force", timeout=300)
+                if rc == 0 or "no containers are open" in ctx.status():
+                    break
+                why = "close: " + (cout.strip().splitlines() or ["(no output)"])[-1][:150]
+                reasons[why] = reasons.get(why, 0) + 1
+            else:
+                raise Fail(f"round {i}: the container couldn't be closed in 30 attempts:\n{cout}")
+            if holder:
+                vm.kill(holder)
+                forced += 1
+        for why, k in sorted(reasons.items(), key=lambda x: -x[1]):
+            log(f"low resources: {k} x {why}")
+        failed, qout = lowres_failed_count(vm)
+        log(f"low resources: {opened}/60 opens succeeded ({forced} forced closes with an open file); "
+            f"{verified} flushed writes read back after a reopen; allocations failed deliberately: {failed}")
+        if not failed:
+            raise Fail("the low resources simulation failed no allocation: the pass would prove nothing\n" + qout[-2500:])
+        if opened < 3 or verified < 1:
+            raise Fail(f"too few opens ({opened}) or verified writes ({verified}) under the simulation: the pass would prove little")
+        rc, out = vm.winluks(f"close --all --force", timeout=300)
     except Exception as e:
-        status, msg = "ERROR", f"{e!r}"
+        status, msg = ("FAIL" if isinstance(e, Fail) else "ERROR"), f"{e!r}"
     vm.wait(900)
     problems = ctx.cleanup()
     new = sorted(set(vm.bugchecks()) - dumps_before)
     if new:
         problems.append(f"BUGCHECK: {new}\n{vm.analyze_dump(new[-1].split(' ')[0])[-4000:]}")
     if problems:
-        status, msg = "FAIL", "\n".join(problems)
-    return [{"test": "lowres+verifier", "title": "low-resources simulation: open/write/close loops", "status": status,
-             "seconds": round(time.time() - t0), "message": msg}]
-
+        status, msg = "FAIL", (msg + "\n" if msg else "") + "\n".join(problems)
+    return [{"test": "lowres+verifier", "title": "low-resources simulation: open/write/verify/forced-close loops; "
+             "allocations must really fail", "status": status, "seconds": round(time.time() - t0), "message": msg}]
 
 if __name__ == "__main__":
     sys.exit(main())
