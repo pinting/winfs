@@ -4,7 +4,7 @@
 # make setup    install Windows from $(ISO) into vm/, unattended (FORCE=1 reinstalls)
 # make start    start the VM (QEMU and swtpm in the background)
 # make stop     shut it down
-# make build    the driver (luks/), the guest tools
+# make build    the driver (luks/), the guest tools and the test runner
 # make check    host tests
 # make test     integration tests in the VM (TEST_FLAGS)
 # make clean    remove the build outputs
@@ -24,6 +24,7 @@ VM := $(CURDIR)/vm
 VMCTL := /usr/bin/python3 vm/vm_ctl.py
 PS := /usr/bin/python3 vm/winrm_exec.py
 AUDIT := /usr/bin/python3 vm/kvm_audit.py
+GO_TOOLS := build/wltest
 
 # QEMU: q35 with KVM, OVMF, a TPM 2.0 (swtpm), an xHCI controller and PCIe root ports for hot-plugged
 # test disks, S3/S4; QMP on vm/qmp.sock; WinRM, RDP and VNC on 127.0.0.1 only.
@@ -75,17 +76,21 @@ endef
 
 .PHONY: build check test setup start stop clean $(if $(FORCE),$(VM)/.setup_done)
 
-build:
+build: $(GO_TOOLS)
 	make -C luks
 	cmake -G Ninja -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc -DCMAKE_BUILD_TYPE=Release \
 		-S tests/guest -B build/guest >/dev/null
 	cmake --build build/guest
 
+$(GO_TOOLS) &: $(shell find tests -name '*.go') tests/go.mod
+	cd tests && go vet ./... && go build -o ../build/ ./cmd/wltest
+
 check:
 	PYTHON=/usr/bin/python3 WORK=$(CURDIR)/build/host_tests bash tests/unit/run_host_tests.sh
+	(cd tests && go test ./...)
 
 test: build $(VM)/.setup_done
-	/usr/bin/python3 tests/winluks_test.py $(TEST_FLAGS)
+	build/wltest run $(TEST_FLAGS)
 
 setup: $(VM)/.setup_done
 

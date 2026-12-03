@@ -15,8 +15,9 @@ under test.
 **Oracle independence.** Every container payload is encrypted and decrypted by
 cryptsetup itself (offline `reencrypt`, rootless, with a known volume key under a
 native `luksFormat` header), never by our code. File systems are made and checked by
-independent tools as well: `mkntfs`, `ntfscp`, `ntfscat` and `ntfsfix` (ntfs-3g),
-`mkfs.exfat` and `fsck.exfat` (exfatprogs), and Windows `format` and `chkdsk`.
+independent tools as well: `mkntfs`, `ntfscp` and `ntfsfix` (ntfs-3g), 7-Zip,
+`mkfs.exfat` and `fsck.exfat` (exfatprogs), a small exFAT reader, and Windows `format`
+and `chkdsk`.
 
 ## 2. The VM
 
@@ -44,36 +45,69 @@ hibernation).
 
 | Component | Where | Role |
 |---|---|---|
-| test tools | `tests/guest/` | `blktest.exe` (raw block patterns and a model log), `fsx.exe` (file exerciser, durability journal, fill, memory hog), `ejector.exe` (CM safe-removal request). |
-| host tests | `tests/unit/` | Crypto KATs, header parsing against about 50 cryptsetup-made headers, ASan/UBSan. |
-| VM tests | `tests/winluks_test.py`, `tests/winluks_testlib.py` | End-to-end suite (§4). |
+| guest test tools | `tests/guest/` | `blktest.exe` (raw block patterns and a model log), `fsx.exe` (file exerciser, durability journal, fill, memory hog), `ejector.exe` (CM safe-removal request). Not shipped. |
+| unit tests | `tests/unit/` | Crypto KATs, header parsing against about 50 cryptsetup-made headers, the detached-header device check, ASan/UBSan. |
+| integration suite | `tests/` (Go: `cmd/wltest`, `internal/`, `suites/`) | End-to-end suite in the VM (§4). |
 | third-party suites | `tests/thirdparty/` | Fetch scripts for IfsTest and DiskIO (HLK), winfsp-tests, winfstest and WinFsp's fsx, each file pinned by hash, downloaded into `build/` on first use. Nothing third-party is committed. |
 
 ## 4. Test plan
 
+**Layers.** Each test exercises one layer. The LUKS layer (L) uses the decrypted volume
+raw, without a file system. The file system layer (F) runs per file system (NTFS, exFAT;
+ext4 later) and per stack: the file system on WinLUKS, or on a plain disk without
+encryption, which is the baseline for differential tests and shows whether a failure is
+WinLUKS' or the file system's. Tests of WinLUKS' own lifecycle with a mounted file
+system have no plain variant.
+
 | # | Test | Proves |
 |---|---|---|
-| T1 | `list` finds containers on GPT Linux, GPT basic-data, MBR 0x83 and unpartitioned whole disks; `dump` matches `cryptsetup luksDump` | discovery |
-| T2 | Wrong passphrase, wrong slot, key file with offset and size, Unicode; real KDF costs on extra slots (Argon2id 1 GiB x4 and 4 GiB x4, Argon2i 256 MiB, PBKDF2-SHA512 1M iterations), each found by searching all slots; unsupported (integrity, reencrypt, serpent, unknown requirement) and corrupted headers; the secondary header alone; a detached header | refusal paths, KDFs |
-| T3 | **Raw block oracle.** `blktest` writes seeded patterns (sizes 1 sector to 8 MiB, random aligned offsets including the last sector; sync, overlapped QD32, unbuffered). It reads back and verifies, and rejects out-of-range and unaligned I/O. On the host, cryptsetup decrypts and the image is compared byte for byte with the model. Run on LUKS1 and LUKS2, 512 and 4096 B sectors, and every cipher; `blktest edge` on every configuration: bounds, sector-multiple offsets and lengths, buffers 1/3/8/16/511 bytes off alignment spanning pages (refused cleanly or exact, nothing written outside the buffer), single 16 and 64 MiB transfers | bit-exact dm-crypt compatibility, bounds |
-| T4 | Linux → Windows: NTFS made by `mkntfs`, a tree copied in by `ntfscp`; Windows verifies every hash | interop |
-| T5 | Windows → Linux: Windows writes trees on NTFS and exFAT (Linux-made and Windows-formatted); `chkdsk` is clean; the host decrypts with cryptsetup, `ntfsfix -n` and `fsck.exfat -n` are clean, and the files extracted with `ntfscat`/7z hash equal | interop, file system consistency |
-| T6 | `fsx` on NTFS and exFAT: buffered, unbuffered, write-through and memory-mapped I/O, truncate, sparse ranges; model compare after a remount | data path incl. paging I/O |
-| T7 | Parallel stress: 4 volumes × several writers, plus a memory hog | concurrency, forward progress |
-| T8 | Close semantics: busy refusal; forced close with open handles (later writes fail, no bugcheck); reopen is intact; repeated open/write/close cycles while I/O races the close | lifecycle |
-| T9 | Flush propagation: `FlushFileBuffers` on our volume and on files reaches the disk (flush counter of the cache disk below); nothing is left unflushed after close | durability plumbing |
-| T10 | Power cut with a **volatile disk cache**: the container sits on `tests/nbd_cache_server.py`, an NBD disk that keeps writes in a cache until FLUSH/FUA and on a simulated power cut persists a random subset (any version) of the unflushed atoms. A plain QEMU reset would lose nothing (unflushed data is already in host memory), so it can't catch a missing flush. Raw: blktest epochs acknowledged after each flush must survive bit-exact, and a control check claiming one more epoch must fail. NTFS: `fsx journal` with acks, reboot, reopen, `chkdsk`; every acknowledged operation is present | crash consistency |
-| T11 | USB removal: safe removal vetoed with an open file and allowed when idle; surprise removal under write load (no bugcheck, I/O fails, volume torn down); re-plug and reopen | PnP |
-| T12 | Reboot and shutdown with containers open: no hang, data flushed | shutdown |
-| T13 | Security: a standard user can't open `\\.\WinLuks` or raw-read the decrypted volume, but can use files per their ACLs; the ciphertext device is exclusive while open; LUKS header bytes are unchanged after all tests | access control, header safety |
-| T14 | Read-only open (and write-protected media); TRIM on/off: with discards off nothing reaches the disk, with discards on ranges are translated and the header survives | flags |
-| T15 | `sc stop` refused while a volume is open, works when idle; the driver reloads | unload |
-| T16 | The whole suite under Driver Verifier (standard flags + I/O verification + low-resources simulation on winluks.sys); scan for bugchecks and analyze dumps with `cdb` | kernel hygiene |
-| T17 | Pagefile creation on our volume is refused | paging safety |
-| T18 | Closing from session 0 and from the desktop while Explorer shows the drive (Explorer's handles, proven with `fsx handles`, must not block the close) | desktop |
-| T19 | Hibernation fail-safes: with fast startup on, `open` is refused by the CLI (before the passphrase) and by the driver (CLI check skipped); with it off, opens work; hibernation and then a hybrid shutdown (fast startup turned on while volumes are open) with fsx running and unflushed files: at the power-off the guest's memory is dumped and must not contain any 16-byte piece of either volume key (a positive control finds them while the volumes are open; a dump after the refused opens must not either), the host finds both file systems clean and complete; Windows resumes (S4) or hybrid-boots (Kernel-Boot event 27), the volumes are closed, `status` and the driver log say why, and the containers reopen intact with chkdsk clean. With S3 (not in this VM): closed over sleep with hibernation on, kept with it off | power transitions |
-| T20 | Disks over 2 TiB (3 TiB sparse images; LUKS1, LUKS2 XTS 512/4096-byte sectors, ESSIV on a 4Kn disk, and `plain` IVs that wrap at 2^32 like dm-crypt's): `blktest region` writes and checks patterns around byte 4 GiB, around 512-byte sector 2^32 and in the last MiB; the host decrypts those regions with OpenSSL (cryptsetup can only decrypt whole payloads; the OpenSSL decryption is checked against cryptsetup-encrypted images first), and encrypts a region far out that the guest must read back; NTFS formatted on a 3 TiB volume keeps its backup boot sector in the last sector | 64-bit sector arithmetic |
-| T21 | Performance: `blktest bench` (sequential 1 MiB QD8, random 4 KiB QD1 and QD32) on a raw NVMe disk and through WinLUKS on the same kind of disk; the numbers are logged, and below a quarter of the raw speed is a failure (serialized I/O, lost AES-NI) | usability |
-| T22 | IfsTest from the HLK (tests/thirdparty/fetch-ifstest.sh; ifscfg setup, restart, restore afterwards): every group, the storage logo's arguments without paging-file testing, on NTFS on a plain disk and on NTFS on a WinLUKS volume; ntlog results parsed per test; every test that passes on the plain disk must pass on WinLUKS; chkdsk and ntfsfix afterwards. In the WinRM session the Encryption group (no EFS keys) and the tests that start processes as the test user (Quotas, two Security tests) fail or are blocked on both disks, so they aren't compared | differential file system semantics |
-| T23 | winfsp-tests (external mode, each test in its own process with a timeout) winfstest (secfs.test, built with MinGW-w64, its Python 2 harness ported mechanically) and secfs.test's fsx port (as WinFsp's CI runs it: cached+uncached, reopening, an EA, a named stream) run on NTFS on a plain USB disk and on NTFS on a WinLUKS volume of the same size; every test that passes on the plain disk must pass on WinLUKS; then chkdsk, and ntfsfix on the host-decrypted image | differential file system semantics |
-| T24 | HLK DiskIO (tests/thirdparty/fetch-hlk-storage.sh: DiskIO from the HLK's Device.Storage content, the WTT logging libraries from TAEF Tools, all pinned by hash), run on the desktop through a loopback SMB share (it takes only PnP disks or shares; a WinLUKS volume deliberately doesn't pretend to be a disk) of NTFS on WinLUKS: apv/xv/sv write-and-verify at 64 KiB QD8 and 4 KiB QD32 (bfs is required for DiskIO to build a test case, and stopped when it starts); no corruption, chkdsk, ntfsfix | HLK workload (cache-assisted) |
+| L1 | `list` finds containers on GPT Linux, GPT basic-data, MBR 0x83 and unpartitioned whole disks; `dump` matches `cryptsetup luksDump` | discovery |
+| L2 | Wrong passphrase, wrong slot, key file with offset and size, Unicode; real KDF costs on extra slots (Argon2id 1 GiB x4 and 4 GiB x4, Argon2i 256 MiB, PBKDF2-SHA512 1M iterations), each found by searching all slots; unsupported (integrity, reencrypt, serpent, unknown requirement) and corrupted headers; the secondary header alone; a detached header | refusal paths, KDFs |
+| L3 | **Raw block oracle.** `blktest` writes seeded patterns (sizes 1 sector to 8 MiB, random aligned offsets including the last sector; sync, overlapped QD32, unbuffered). It reads back and verifies, and rejects out-of-range and unaligned I/O. On the host, cryptsetup decrypts and the image is compared byte for byte with the model. Run on LUKS1 and LUKS2, 512 and 4096 B sectors, and every cipher; `blktest edge` on every configuration: bounds, sector-multiple offsets and lengths, buffers 1/3/8/16/511 bytes off alignment spanning pages (refused cleanly or exact, nothing written outside the buffer), single 16 and 64 MiB transfers | bit-exact dm-crypt compatibility, bounds |
+| L4 | Parallel stress: 4 raw volumes of different formats × 8 writer threads each, plus a memory hog; each checked against its model in the guest and on the host | concurrency, forward progress |
+| L5 | Flush propagation on a raw volume: every volume flush reaches the disk (flush counter of the cache disk below); plain writes don't become FUA; nothing is left unflushed after close | durability plumbing |
+| L6 | Power cut with a **volatile disk cache** under raw load: the container sits on `internal/nbdcache`, an NBD disk that keeps writes in a cache until FLUSH/FUA and on a simulated power cut persists a random subset (any version) of the unflushed atoms. A plain QEMU reset would lose nothing (unflushed data is already in host memory), so it can't catch a missing flush. blktest epochs acknowledged after each flush must survive bit-exact, and a control check claiming one more epoch must fail | crash consistency |
+| L7 | Surprise removal under raw write load (no bugcheck, I/O fails, volume torn down, acknowledged epochs intact); a raw handle vetoes safe removal; re-plug and reopen | PnP |
+| L8 | Access control: a standard user can't open `\\.\WinLuks`, close volumes or raw-read the decrypted volume; the ciphertext device is exclusive while open | access control, header safety |
+| L9 | Read-only open and write-protected media refuse raw writes, the image is unchanged; TRIM (blktest's raw DSM requests on NVMe): refused without discards, with discards the trimmed ranges, and only they, are deallocated; the header's persistent flag | flags |
+| L10 | `sc stop` refused while a volume is open, works when idle; the driver reloads | unload |
+| L11 | Disks over 2 TiB (3 TiB sparse images; LUKS1, LUKS2 XTS 512/4096-byte sectors, ESSIV on a 4Kn disk, and `plain` IVs that wrap at 2^32 like dm-crypt's): `blktest region` writes and checks patterns around byte 4 GiB, around 512-byte sector 2^32 and in the last MiB; the host decrypts those regions with its own sector crypto (checked against cryptsetup-encrypted images first: cryptsetup can only decrypt whole payloads), and encrypts a region far out that the guest must read back | 64-bit sector arithmetic |
+| L12 | Performance: `blktest bench` (sequential 1 MiB QD8, random 4 KiB QD1 and QD32) on a raw NVMe disk and through WinLUKS on the same kind of disk; the numbers are logged, and below a quarter of the raw speed is a failure (serialized I/O, lost AES-NI) | usability |
+| F1 | Interop: file systems made by the Linux tools (with files where they can add them: ntfscp) and by Windows `format`, on LUKS1/LUKS2, 512/4096-byte sectors, 512e and 4Kn disks; Windows verifies the host's files and writes a tree; `chkdsk` is clean; on the host the checker is clean and every file read back hashes equal | interop, file system consistency |
+| F2 | `fsx`: buffered, unbuffered, write-through and memory-mapped I/O, truncate, sparse ranges; model compare after a remount and on the host | data path incl. paging I/O |
+| F3 | Close semantics: busy refusal; forced close with open handles (later writes fail, no bugcheck); reopen is intact; repeated open/write/close cycles while I/O races the close | lifecycle |
+| F4 | Flush propagation through the file system: `FlushFileBuffers` on files and write-through writes reach the disk; nothing is left unflushed after the dismount | durability plumbing |
+| F5 | Power cut with the volatile disk cache under `fsx journal` (acknowledged durable file operations); reboot, remount, `chkdsk`; every acknowledged operation is present; the host's checker is clean (journaled file systems) | crash consistency |
+| F6 | USB removal of a mounted file system: safe removal vetoed with an open file and allowed when idle (Explorer showing the drive); surprise removal with an open file; re-plug and reopen | PnP |
+| F7 | Reboot and shutdown with containers open: no hang, data flushed | shutdown |
+| F8 | File security: a standard user can use files per their ACLs and nothing else (file systems with ACLs) | access control |
+| F9 | A file system on read-only and write-protected volumes (mounts, reads right, can't be written, the image is unchanged); the file system's own TRIM of freed clusters reaches the disk only with discards allowed; the header's persistent flag | flags |
+| F10 | Pagefile creation on our volume is refused | paging safety |
+| F11 | Closing from session 0 and from the desktop while Explorer shows the drive (Explorer's handles, proven with `fsx handles`, must not block the close) | desktop |
+| F12 | Hibernation fail-safes: with fast startup on, `open` is refused by the CLI (before the passphrase) and by the driver (CLI check skipped); with it off, opens work; hibernation and then a hybrid shutdown (fast startup turned on while volumes are open) with fsx running and unflushed files: at the power-off the guest's memory is dumped and must not contain any 16-byte piece of either volume key (a positive control finds them while the volumes are open; a dump after the refused opens must not either), the host finds both file systems clean and complete; Windows resumes (S4) or hybrid-boots (Kernel-Boot event 27), the volumes are closed, `status` and the driver log say why, and the containers reopen intact with chkdsk clean. With S3 (not in this VM): closed over sleep with hibernation on, kept with it off | power transitions |
+| F13 | A file system formatted on a 3 TiB volume: chkdsk clean, its structures at both ends (NTFS: the backup boot sector in the last sector; exFAT: both boot regions) where the host expects them | 64-bit sector arithmetic |
+| F14 | IfsTest from the HLK (tests/thirdparty/fetch-ifstest.sh; ifscfg setup, restart, restore afterwards): every group, the storage logo's arguments without paging-file testing, on the file system on a plain disk and on WinLUKS; ntlog results parsed per test; every test that passes on the plain disk must pass on WinLUKS; chkdsk and the host's checker afterwards. In the WinRM session the Encryption group (no EFS keys) and the tests that start processes as the test user (Quotas, two Security tests) fail or are blocked on both disks, so they aren't compared | differential file system semantics |
+| F15 | winfsp-tests (external mode, each test in its own process with a timeout), winfstest (secfs.test, built with MinGW-w64, its Python 2 harness ported mechanically) and secfs.test's fsx port (as WinFsp's CI runs it: cached+uncached, reopening, an EA, a named stream) on the file system on a plain disk and on WinLUKS; every test that passes on the plain disk must pass on WinLUKS; then chkdsk and the host's checker | differential file system semantics |
+| F16 | HLK DiskIO (tests/thirdparty/fetch-hlk-storage.sh: DiskIO from the HLK's Device.Storage content, the WTT logging libraries from TAEF Tools, all pinned by hash), run on the desktop through a loopback SMB share (it takes only PnP disks or shares; a WinLUKS volume deliberately doesn't pretend to be a disk): apv/xv/sv write-and-verify at 64 KiB QD8 and 4 KiB QD32 (bfs is required for DiskIO to build a test case, and stopped when it starts); no corruption, chkdsk, the host's checker | HLK workload (cache-assisted) |
+| F17 | Under Driver Verifier (standard flags + I/O verification + deadlock detection + DMA + security checks on winluks.sys) the suite's tests that don't restart the guest run again; then the low-resources simulation with open/write/verify/forced-close loops: failures are allowed, crashes, leaks and wrong data aren't, and the simulation must really have failed allocations; bugchecks are analyzed with `cdb` | kernel hygiene |
+
+Every test also ends with the common checks: all volumes close, the idle driver unloads
+(a leaked device object keeps it loaded), the protected LUKS headers are unchanged, the
+driver log shows no self-test failure or leak, and no crash dump appeared.
+
+## 5. Layout of the Go code
+
+| Package | Role |
+|---|---|
+| `cmd/wltest` | the command line: selection (`--layer`, `--fs`, `--stack`, `--only`, `--skip`), `list`, `run`, `deploy`, `--verifier` |
+| `internal/harness` | test registry, expansion over file systems and stacks, the test context (`Ctx`: images, disks, guest commands, checks that fail the test), `Volume` (the stack abstraction), the runner (cleanup, leak and crash checks, results.json), deploy, Driver Verifier |
+| `internal/vm` | the VM: QEMU lifecycle over QMP, boot recovery, hot-plug of USB/NVMe disks, power cuts, hibernation, memory dumps; the guest over WinRM (PowerShell, winluks.exe, processes, files, hashes, crash dumps) |
+| `internal/winrm` | a WS-Management client (shells, commands, chunked stdin, streamed output) and PowerShell on top |
+| `internal/qmp` | QEMU's machine protocol |
+| `internal/nbdcache` | an NBD disk with a volatile write cache, for power cuts that really lose unflushed writes |
+| `internal/luks` | containers made by cryptsetup, decrypted by cryptsetup, header surgery, volume keys, the host's own sector crypto (checked against cryptsetup), key search in memory dumps |
+| `internal/fs` | the file systems under test: host tools (make, check, read), layout checks, chkdsk tolerances, capabilities |
+| `internal/pattern` | blktest's data pattern and schedule, fsx's journal model (bit-compatible with the guest tools) |
+| `internal/image` | sparse images, regions, GPT/MBR disks, file trees |
+| `internal/guesttools` | command lines and output of the guest tools |
+| `suites/luks`, `suites/fs` | the tests |
