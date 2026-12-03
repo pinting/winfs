@@ -39,4 +39,25 @@ for flavor in asan o3; do
     "$WORK/luks_user_test_$flavor" "$WORK/images/manifest.txt"
 done
 
+echo "== detached-header device check =="
+F="$WORK/foreign"
+rm -rf "$F"; mkdir -p "$F"
+gcc -O2 -Wall -Wextra -fsanitize=address,undefined $INC -o "$F/test" "$HERE/luks_foreign_test.c" "$SRC/common/luks_foreign.c"
+mk() { truncate -s 64M "$F/$1"; }
+mk ntfs; mkfs.ntfs -q -F -f "$F/ntfs" >/dev/null 2>&1
+mk exfat; mkfs.exfat "$F/exfat" >/dev/null
+mk fat32; mkfs.vfat -F 32 "$F/fat32" >/dev/null
+mk fat16; mkfs.vfat -F 16 "$F/fat16" >/dev/null
+mk ext4; mkfs.ext4 -q -F "$F/ext4" >/dev/null
+mk gpt; sgdisk -n 1:2048:+16M -t 1:8300 "$F/gpt" >/dev/null
+mk mbr; echo 'start=2048, size=32768, type=83' | sfdisk -q "$F/mbr" >/dev/null
+mk luks; echo -n pw | cryptsetup luksFormat -q --type luks2 --pbkdf pbkdf2 --pbkdf-force-iterations 1000 --key-file - "$F/luks"
+mk zero
+head -c 64M /dev/urandom > "$F/random"
+uuid=$(cryptsetup luksUUID "$F/luks" | tr -d -)
+"$F/test" 512 - found "$F"/ntfs "$F"/exfat "$F"/fat32 "$F"/fat16 "$F"/ext4 "$F"/gpt "$F"/mbr "$F"/luks
+"$F/test" 4096 - found "$F"/gpt "$F"/mbr
+"$F/test" 512 "$uuid" clean "$F"/luks "$F"/zero "$F"/random
+"$F/test" random
+
 echo "host tests passed; work directory: $WORK"
