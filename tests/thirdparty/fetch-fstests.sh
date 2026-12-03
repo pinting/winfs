@@ -10,6 +10,8 @@
 #   winfstest      black-box Win32 file system tests from billziss-gh/secfs.test (BSD-style
 #                  licence), built here with MinGW-w64. Its harness is Python 2: it gets a
 #                  mechanical port to Python 3, and the Windows embeddable Python runs it.
+#   fsx            the Windows port of Apple's fsx in the same repository (what WinFsp's CI
+#                  runs), built here with MinGW-w64 (APSL 2.0).
 #
 # Needs curl, msitools (msiextract), 7z and x86_64-w64-mingw32-gcc.
 set -euo pipefail
@@ -49,7 +51,7 @@ cp "$(find "$OUT/x" -name winfsp-x64.dll | head -1)" "$OUT/winfsp/"
 rm -rf "$OUT/x"
 
 # winfstest
-rm -rf "$OUT/winfstest" "$OUT/src"
+rm -rf "$OUT/winfstest" "$OUT/fsx" "$OUT/src"
 mkdir -p "$OUT/src" "$OUT/winfstest"
 tar xzf "$DL/secfs.tar.gz" -C "$OUT/src" --strip-components=1
 W="$OUT/src/winfstest"
@@ -86,7 +88,8 @@ for d, _, files in os.walk(os.path.join(w, "t")):
     for f in files:
         if f.endswith(".t"):
             p = os.path.join(d, f)
-            open(p, "w").write(port(open(p).read()))
+            t = port(open(p).read())
+            open(p, "w").write(t)
 EOF
 cat > "$OUT/src/winfstest_mingw.h" <<'EOF'
 /* For building winfstest with MinGW-w64: what MSVC's SDK headers give it. */
@@ -111,6 +114,32 @@ typedef struct _REPARSE_DATA_BUFFER {
     };
 } REPARSE_DATA_BUFFER, *PREPARSE_DATA_BUFFER;
 EOF
+# fsx: MinGW-w64 has getopt_long and _crt_signal_t's equivalent; UCRT's internal errno
+# mapping isn't exported (only error messages use it)
+F="$OUT/src/fstools/src/fsx"
+python3 - "$F/fsx.c" <<'PYEOF'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+for old, new in (("(_crt_signal_t)func", "(__p_sig_fn_t)func"),
+                 ("\tvoid __cdecl __acrt_errno_map_os_error(unsigned long const oserrno);\n"
+                  "\t__acrt_errno_map_os_error(0 == err ? GetLastError() : err);", "\t(void)err;\n\terrno = EIO;"),
+                 ("static inline int getopt_long(int argc, char **argv, char *optstring,\n"
+                  "    const struct option *longopts, int *longindex)\n{\n    return getopt(argc, argv, optstring);\n}\n", "")):
+    assert s.count(old) == 1, old
+    s = s.replace(old, new)
+open(p, "w").write(s)
+PYEOF
+cat > "$F/mingw_shim.c" <<'CEOF'
+#include <errno.h>
+long random(void);
+int __cdecl __acrt_errno_from_os_error(unsigned long e) { (void)e; return EIO; }
+#include "win/random.c"
+CEOF
+mkdir -p "$OUT/fsx"
+x86_64-w64-mingw32-gcc -O2 -w -include stdint.h -I"$F" -o "$OUT/fsx/fsx.exe" "$F/fsx.c" "$F/win/getopt.c" "$F/win/mman.c" \
+    "$F/mingw_shim.c" -lntdll
+
 x86_64-w64-mingw32-gcc -O2 -municode -include "$OUT/src/winfstest_mingw.h" -I"$W" -o "$OUT/winfstest/winfstest.exe" \
     "$W/winfstest.c" -lntdll
 cp "$W/winfstest.py" "$W/License" "$OUT/winfstest/"

@@ -26,6 +26,10 @@
  *   blktest edge <device>
  *       Bounds and alignment: the last sector is readable and writable; I/O past the end, across
  *       the end, at an offset or with a length that isn't a multiple of the sector size fails.
+ *       Buffers at odd addresses (1, 3, 8, 16, 511 bytes past a page, spanning pages): a write
+ *       or read either fails cleanly or moves exactly the right bytes. Single 16 and 64 MiB
+ *       transfers (more than the lower disk takes in one request) read back what was written.
+ *       Everything written is restored.
  *
  *   blktest info <device>
  *       Prints the size and sector size.
@@ -635,6 +639,148 @@ static int edge_expect(const char* what, bool write, uint64_t off, DWORD len, ui
     return (bool)ok == should_work ? 0 : 1;
 }
 
+// One request with a status; no failure accounting.
+static bool io_quiet(bool write, uint64_t off, void* buf, DWORD len, HANDLE ev, DWORD* err) {
+    OVERLAPPED ov;
+    DWORD done = 0;
+    BOOL ok;
+
+    memset(&ov, 0, sizeof(ov));
+    ov.Offset = (DWORD)off;
+    ov.OffsetHigh = (DWORD)(off >> 32);
+    ov.hEvent = ev;
+    ok = write ? WriteFile(dev, buf, len, NULL, &ov) : ReadFile(dev, buf, len, NULL, &ov);
+    if (ok || GetLastError() == ERROR_IO_PENDING)
+        ok = GetOverlappedResult(dev, &ov, &done, TRUE) && done == len;
+    *err = ok ? 0 : GetLastError();
+    return ok;
+}
+
+static void pattern(uint8_t* p, size_t n, uint32_t salt) {
+    for (size_t i = 0; i < n; i++)
+        p[i] = (uint8_t)((i * 131 + (i >> 9) * 7 + salt) ^ (salt >> 8));
+}
+
+/* Requests whose buffer isn't aligned. The I/O manager refuses them if the device's alignment
+ * requirement says so; if one goes through, the data must be exact: the driver mustn't assume
+ * aligned or page-contained buffers when it encrypts out of them or decrypts into them. */
+static int edge_buffers(HANDLE ev) {
+    static const DWORD shifts[] = { 1, 3, 8, 16, 511 };
+    const DWORD len = 3 * sector_size + (sector_size >= 4096 ? 0 : 8192);   // spans pages either way
+    const uint64_t off = 8 * (uint64_t)sector_size;
+    uint8_t* area = VirtualAlloc(NULL, 4 << 20, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    uint8_t* save = area + (1 << 20);
+    uint8_t* chk = area + (2 << 20);
+    uint8_t* odd;
+    int bad = 0;
+    DWORD err;
+
+    if (!area)
+        die("alloc");
+    if (!io_quiet(false, off, save, len, ev, &err)) {
+        printf("odd buffers: saving the area failed (error %lu)  <-- WRONG\n", err);
+        return 1;
+    }
+
+    for (size_t k = 0; k < sizeof(shifts) / sizeof(shifts[0]); k++) {
+        DWORD sh = shifts[k];
+        odd = area + 4096 + sh;   // sh bytes past a page boundary
+
+        // write from an odd buffer, read back aligned
+        pattern(odd, len, (uint32_t)(0x1000 + k));
+        if (io_quiet(true, off, odd, len, ev, &err)) {
+            if (!io_quiet(false, off, chk, len, ev, &err) || memcmp(chk, odd, len)) {
+                printf("write from a buffer %lu bytes off alignment: the disk has other data  <-- WRONG\n", sh);
+                bad++;
+            } else
+                printf("write from a buffer %lu bytes off alignment: exact\n", sh);
+        } else if (err == ERROR_INVALID_PARAMETER || err == ERROR_NOACCESS)
+            printf("write from a buffer %lu bytes off alignment: refused (error %lu)\n", sh, err);
+        else {
+            printf("write from a buffer %lu bytes off alignment: error %lu  <-- WRONG\n", sh, err);
+            bad++;
+        }
+
+        // write aligned, read into an odd buffer; the bytes around it must stay untouched
+        pattern(chk, len, (uint32_t)(0x2000 + k));
+        if (!io_quiet(true, off, chk, len, ev, &err)) {
+            printf("aligned write failed (error %lu)  <-- WRONG\n", err);
+            bad++;
+            continue;
+        }
+        memset(area, 0x5a, 2 * 4096 + len + 4096);
+        if (io_quiet(false, off, odd, len, ev, &err)) {
+            bool fence = true;
+            for (uint8_t* q = area; q < odd; q++)
+                fence &= *q == 0x5a;
+            for (uint8_t* q = odd + len; q < odd + len + 4096; q++)
+                fence &= *q == 0x5a;
+            if (memcmp(odd, chk, len) || !fence) {
+                printf("read into a buffer %lu bytes off alignment: %s  <-- WRONG\n", sh,
+                       fence ? "wrong data" : "bytes outside the buffer changed");
+                bad++;
+            } else
+                printf("read into a buffer %lu bytes off alignment: exact\n", sh);
+        } else if (err == ERROR_INVALID_PARAMETER || err == ERROR_NOACCESS)
+            printf("read into a buffer %lu bytes off alignment: refused (error %lu)\n", sh, err);
+        else {
+            printf("read into a buffer %lu bytes off alignment: error %lu  <-- WRONG\n", sh, err);
+            bad++;
+        }
+    }
+
+    if (!io_quiet(true, off, save, len, ev, &err)) {
+        printf("odd buffers: restoring the area failed (error %lu)  <-- WRONG\n", err);
+        bad++;
+    }
+    VirtualFree(area, 0, MEM_RELEASE);
+    return bad;
+}
+
+// One transfer of len bytes, more than any lower disk takes in one request: the driver splits it.
+static int edge_big(DWORD len, HANDLE ev) {
+    const uint64_t off = dev_size >= 4 * (uint64_t)len ? dev_size / 2 / sector_size * sector_size - sector_size : 0;
+    uint8_t* save = VirtualAlloc(NULL, len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    uint8_t* w = VirtualAlloc(NULL, len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    uint8_t* r = VirtualAlloc(NULL, len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    int bad = 0;
+    DWORD err;
+
+    if (!save || !w || !r)
+        die("alloc");
+    if (off + len > dev_size) {
+        printf("%lu MiB transfer: the device is too small, skipped\n", len >> 20);
+        goto end;
+    }
+    if (!io_quiet(false, off, save, len, ev, &err)) {
+        printf("%lu MiB read: error %lu  <-- WRONG\n", len >> 20, err);
+        bad++;
+        goto end;
+    }
+    pattern(w, len, len);
+    if (!io_quiet(true, off, w, len, ev, &err) || !io_quiet(false, off, r, len, ev, &err)) {
+        printf("%lu MiB write and read back: error %lu  <-- WRONG\n", len >> 20, err);
+        bad++;
+    } else if (memcmp(w, r, len)) {
+        size_t i = 0;
+        while (w[i] == r[i])
+            i++;
+        printf("%lu MiB transfer at %llu: read back differs from byte %llu  <-- WRONG\n", len >> 20,
+               (unsigned long long)off, (unsigned long long)i);
+        bad++;
+    } else
+        printf("%lu MiB transfer at %llu (not aligned to it): exact\n", len >> 20, (unsigned long long)off);
+    if (!io_quiet(true, off, save, len, ev, &err)) {
+        printf("%lu MiB restore: error %lu  <-- WRONG\n", len >> 20, err);
+        bad++;
+    }
+end:
+    VirtualFree(save, 0, MEM_RELEASE);
+    VirtualFree(w, 0, MEM_RELEASE);
+    VirtualFree(r, 0, MEM_RELEASE);
+    return bad;
+}
+
 static int do_edge(const wchar_t* path) {
     uint8_t* buf = VirtualAlloc(NULL, 1 << 20, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     uint8_t* save = VirtualAlloc(NULL, 1 << 20, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -666,6 +812,9 @@ static int do_edge(const wchar_t* path) {
         bad += edge_expect("write 512 bytes", true, 0, UNIT, buf, ev, false);
     }
     bad += edge_expect("read 1 MiB at 0", false, 0, 1 << 20, buf, ev, true);
+    bad += edge_buffers(ev);
+    bad += edge_big(16 << 20, ev);
+    bad += edge_big(64 << 20, ev);
 
     printf("BLKTEST_%s failures=%d\n", bad ? "BAD" : "OK", bad);
     return bad ? 1 : 0;

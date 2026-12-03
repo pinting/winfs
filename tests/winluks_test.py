@@ -450,7 +450,7 @@ def t1(ctx):
 # T2 refusal paths, key slots, key files, detached and damaged headers
 # ---------------------------------------------------------------------------
 
-@test("T2", "passphrases, key slots, key files, unicode, unsupported and damaged headers, detached header")
+@test("T2", "passphrases, key slots (Argon2id up to 4 GiB, Argon2i, PBKDF2), key files, unicode, unsupported and damaged headers, the secondary header, detached header")
 def t2(ctx):
     vm = ctx.vm
     files = {"check.txt": b"refusal paths\r\n"}
@@ -467,6 +467,20 @@ def t2(ctx):
     run(CS + ["luksAddKey", "--key-file", "-", "--new-keyfile-offset", "100", "--new-keyfile-size", "64"] + FAST_KDF + [base.path, kf],
         PW.encode())
     run(CS + ["luksAddKey", "--key-file", "-"] + FAST_KDF + [base.path, slot2], PW.encode())
+    # key slots with the KDFs and costs people use: slot 3 cryptsetup's default Argon2id
+    # (1 GiB, 4 threads), slot 4 Argon2i, slot 5 PBKDF2-SHA512 with a million iterations, slot 6
+    # Argon2id at the format's maximum memory (4 GiB)
+    kdf_slots = {
+        3: ("argon2id 1 GiB x4", ["--pbkdf", "argon2id", "--pbkdf-memory", "1048576", "--pbkdf-parallel", "4", "--pbkdf-force-iterations", "4"]),
+        4: ("argon2i 256 MiB x1", ["--pbkdf", "argon2i", "--pbkdf-memory", "262144", "--pbkdf-parallel", "1", "--pbkdf-force-iterations", "6"]),
+        5: ("pbkdf2-sha512 1M", ["--pbkdf", "pbkdf2", "--hash", "sha512", "--pbkdf-force-iterations", "1000000"]),
+        6: ("argon2id 4 GiB x4", ["--pbkdf", "argon2id", "--pbkdf-memory", "4194304", "--pbkdf-parallel", "4", "--pbkdf-force-iterations", "4"]),
+    }
+    for n, (_, args) in kdf_slots.items():
+        nf = os.path.join(WORK, f"t2_kdf{n}.txt")
+        with open(nf, "w") as f:
+            f.write(f"kdf slot {n} passphrase")
+        run(CS + ["luksAddKey", "--key-file", "-", "--new-key-slot", str(n)] + args + [base.path, nf], PW.encode())
     hdr_backup = os.path.join(WORK, "t2_header.img")
     if os.path.exists(hdr_backup):
         os.unlink(hdr_backup)
@@ -519,6 +533,12 @@ def t2(ctx):
     tp(good, None, f"--key-file {kfg} --keyfile-offset 99 --keyfile-size 64", 2, "key file at the wrong offset")
     tp(good, None, f"--key-file {kfg} --keyfile-offset 100 --keyfile-size 63", 2, "key file one byte short")
     tp(good, None, f"--key-file {kfg}", 2, "whole key file")
+    for n, (what, _) in kdf_slots.items():
+        t0 = time.time()
+        out = tp(good, f"kdf slot {n} passphrase", "", 0, f"{what} slot (all slots searched)")
+        expect(f"key slot {n}" in out, f"{what}: wrong slot reported: {out}")
+        log(f"{what}: unlocked slot {n} in {time.time() - t0:.1f} s")
+    tp(good, "kdf slot 6 passphrase", "--key-slot 3", 2, "slot 6's passphrase limited to slot 3")
 
     for n, why in (("reencrypt", "reencryption in progress"), ("serpent", "serpent cipher"), ("integrity", "dm-integrity"),
                    ("future", "unknown mandatory requirement"), ("badboth", "both headers damaged"), ("wiped", "no header")):
@@ -597,6 +617,9 @@ def t3(ctx):
         dev_path = f"\\\\?\\GLOBALROOT\\Device\\WinLuksVolume{vol}"
         code, eout, _ = vm.ps(f"& {GUEST_DIR}\\blktest.exe edge '{dev_path}'")
         expect("BLKTEST_OK" in eout, f"{name}: bounds/alignment checks failed:\n{eout}")
+        odd = sorted({m.group(1) for m in re.finditer(r"off alignment: (exact|refused)", eout)})
+        big = len(re.findall(r"MiB transfer at \d+ \(not aligned to it\): exact", eout))
+        log(f"{name}: edges fine; odd-address buffers {'/'.join(odd)}, {big} big transfer(s) exact")
         map_text = ctx.guest_text(f"{GUEST_DIR}\\t3_map.txt")
         ctx.close(str(vol))
         vm.detach(ident)
@@ -1736,6 +1759,133 @@ def t21(ctx):
 
 
 # ---------------------------------------------------------------------------
+# Microsoft's IFS test kit (IfsTest, from the HLK), differential
+# ---------------------------------------------------------------------------
+
+IFS_GUEST = "C:\\ifstest"
+# The storage logo's arguments (ifstest_storagelogo.cmd) on every group, without /p (a paging
+# file on the volume: WinLUKS refuses that by design, see T17). /r: the second volume some tests
+# need; /u /U: the user ifscfg.exe creates.
+IFS_ARGS = "/N 23456789AB /T /m /E -R /j /r C: -d \\Ntfs /u ifstest /U *rw53w52"
+
+IFS_RUN_PS = r"""
+$ErrorActionPreference = 'Continue'
+Set-Location '%(dir)s'
+Remove-Item -Force '%(dir)s\%(tag)s.*' -ErrorAction SilentlyContinue
+$a = @('%(letter)s:') + ('%(args)s' -split ' ') + @('/n', '%(dir)s\%(tag)s.log')
+$p = Start-Process -FilePath '%(dir)s\ifstest.exe' -ArgumentList $a -WorkingDirectory '%(dir)s' -PassThru -WindowStyle Hidden `
+     -RedirectStandardOutput '%(dir)s\%(tag)s.out' -RedirectStandardError '%(dir)s\%(tag)s.err'
+$null = $p.Handle
+if (-not $p.WaitForExit(%(ms)d)) { Stop-Process -Id $p.Id -Force; "IFSTEST TIMEOUT" } else { "IFSTEST EXIT $($p.ExitCode)" }
+"""
+
+
+def ifs_parse(text):
+    """{"Group:Test": ("PASS"|"FAIL"|"BLOCK"|"WARN", detail)} from an ntlog log of ifstest."""
+    res = {}
+    cur = None
+    entry = None
+
+    def finish(e):
+        if not e:
+            return
+        sev, lines = e
+        f = dict((m.group(1).strip(), m.group(2).strip()) for m in (re.match(r"^(\w[\w ]*?)\s*:(.*)$", l) for l in lines) if m)
+        key = f"{f['Group']}:{f['Test']}" if "Group" in f and "Test" in f and f["Group"] != f["Test"] else cur
+        if not key:
+            return
+        rank = {"PASS": 0, "WARN": 1, "BLOCK": 2, "FAIL": 3}
+        state = {"SEV1": "FAIL", "SEV2": "FAIL", "SEV3": "FAIL", "ABORT": "FAIL", "BLOCK": "BLOCK", "WARN": "WARN"}.get(sev)
+        if state and rank[state] > rank[res.get(key, ("PASS", ""))[0]]:
+            res[key] = (state, " ".join(" ".join(lines).split())[:400])
+
+    for line in text.splitlines():
+        m = re.search(r"\+TEST\+(\w+)\s*:", line)
+        if m:
+            finish(entry)
+            entry = None
+            t = re.search(r"Status-Test: (\w+):(\w+)", line)
+            if t:
+                cur = f"{t.group(1)}:{t.group(2)}"
+                res.setdefault(cur, ("PASS", ""))
+            elif m.group(1) in ("SEV1", "SEV2", "SEV3", "ABORT", "BLOCK", "WARN"):
+                entry = (m.group(1), [line[m.end():]])
+        elif entry is not None:
+            if line.startswith("WDKTUID"):
+                finish(entry)
+                entry = None
+            else:
+                entry[1].append(line)
+    finish(entry)
+    return res
+
+
+@test("T22", "IfsTest (Microsoft's IFS test kit from the HLK; every group, the storage logo's settings) on NTFS on a "
+      "WinLUKS volume, compared test by test with NTFS on a plain disk: nothing that passes on the plain disk may fail "
+      "on WinLUKS; chkdsk and the host find the volume consistent afterwards", reboots=True, verifier=False)
+def t22(ctx):
+    vm = ctx.vm
+    fetch_suite("fetch-ifstest.sh", "ifstest/kit/ntlog.dll")
+    vm.push_tree(os.path.join(ROOT, "build", "ifstest", "kit"), IFS_GUEST)
+    # what setupsystem.cmd does: save the security policy, create the test user and group, grant
+    # the privileges, case-sensitive object names (needs a restart)
+    vm.ps(f"Set-Location '{IFS_GUEST}'; secedit /export /cfg '{IFS_GUEST}\\secedit.inf' | Out-Null; & .\\ifscfg.exe", timeout=300, check=True)
+    try:
+        vm.reboot(timeout=900)
+        lb, lw = ctx.letter(), ctx.letter()
+        base_img = plain_ntfs_disk(ctx, "t22b", 2 * GiB, lb)
+        c = ctx.container("t22", luks2(), 2 * GiB)
+        ctx.protect("t22", c.path)
+        n = ctx.attach("t22w", c.path)
+        ctx.open(f"disk{n}", PW, f"--letter {lw}")
+        vm.ps(f"format {lw}: /FS:NTFS /Q /Y /V:WINLUKS", timeout=900, check=True)
+        bugchecks = vm.bugchecks()
+
+        runs = {}
+        for tag, letter in (("base", lb), ("winluks", lw)):
+            t0 = time.time()
+            code, out, err = vm.ps(IFS_RUN_PS % {"dir": IFS_GUEST, "tag": tag, "letter": letter, "args": IFS_ARGS,
+                                                 "ms": 3 * 3600 * 1000}, timeout=3 * 3600 + 600)
+            expect("IFSTEST EXIT" in out, f"ifstest on {letter}: didn't finish: {out.strip()} {err[-500:]}")
+            text = ctx.guest_text(f"{IFS_GUEST}\\{tag}.log")
+            with open(os.path.join(WORK, f"t22_{tag}.log"), "w") as f:
+                f.write(text)
+            runs[tag] = ifs_parse(text)
+            states = [v[0] for v in runs[tag].values()]
+            log(f"ifstest on {tag} ({letter}:): {len(states)} tests in {time.time() - t0:.0f} s, {out.strip().splitlines()[-1]}: "
+                + ", ".join(f"{st} {states.count(st)}" for st in ("PASS", "WARN", "BLOCK", "FAIL")))
+        base, mine = runs["base"], runs["winluks"]
+        ok = ("PASS", "WARN")
+        ok_base = {k for k, v in base.items() if v[0] in ok}
+        expect(len(ok_base) >= 150, f"only {len(ok_base)} IfsTest tests pass on the plain disk: the comparison would prove little")
+        for k in sorted(k for k in base if k not in ok_base):
+            log(f"ifstest {k} fails on the plain disk too (not compared): {base[k][1][:200]}")
+        regress = sorted(k for k in ok_base if mine.get(k, ("missing", ""))[0] not in ok)
+        log(f"ifstest: passing on plain only: {len(regress)}, on WinLUKS only: {len([k for k in mine if mine[k][0] in ok and k not in ok_base])}")
+        expect(vm.bugchecks() == bugchecks, f"crash dumps appeared: {vm.bugchecks()}")
+
+        ctx.expect_chkdsk(lw)
+        ctx.close(f"{lw}:", force=True)
+        vm.detach_all()
+        os.unlink(base_img)
+        out = os.path.join(WORK, "t22_dec.img")
+        c.decrypt_to(out)
+        good, txt = ntfs_check(out)
+        os.unlink(out)
+        expect(good, f"ntfsfix -n finds the WinLUKS volume's NTFS damaged after IfsTest:\n{txt[-2000:]}")
+        expect(not regress, "IfsTest tests that pass on a plain disk fail on WinLUKS (logs in "
+               f"{WORK}/t22_*.log):\n" + "\n".join(f"{k}: {mine.get(k, ('missing', ''))[0]} {mine.get(k, ('', ''))[1][:300]}"
+                                                    for k in regress[:40]))
+    finally:
+        # restoresystem.cmd and cleanup_storagelogo.cmd
+        vm.ps("net user IFSTEST /delete; net localgroup IFSCHILD /delete; "
+              "reg add 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem' /v NtfsQuotaNotifyRate /t REG_DWORD /d 0xe10 /f; "
+              "reg add 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\kernel' /v obcaseinsensitive /t REG_DWORD /d 1 /f; "
+              f"secedit /configure /db '{IFS_GUEST}\\secedit.sdb' /cfg '{IFS_GUEST}\\secedit.inf' /overwrite /quiet", timeout=600)
+        vm.reboot(timeout=900)
+
+
+# ---------------------------------------------------------------------------
 # Third-party file system test suites, differential: NTFS on a plain disk vs NTFS on WinLUKS
 # ---------------------------------------------------------------------------
 
@@ -1772,8 +1922,9 @@ foreach ($t in $tests) {
   $p = Start-Process -FilePath $exe -ArgumentList '--external', '--resilient', $t -WorkingDirectory $work -NoNewWindow -PassThru `
        -RedirectStandardOutput '%(dir)s\o.txt' -RedirectStandardError '%(dir)s\e.txt'
   if (-not $p.WaitForExit(180000)) { Stop-Process -Id $p.Id -Force; "RESULT $t TIMEOUT"; continue }
-  $o = (Get-Content '%(dir)s\o.txt' -Raw) + (Get-Content '%(dir)s\e.txt' -Raw)
-  if ($p.ExitCode -eq 0 -and $o -match 'COMPLETE') { "RESULT $t OK" } else { "RESULT $t FAIL " + ($o -replace '\s+', ' ').Substring(0, [Math]::Min(300, ($o -replace '\s+', ' ').Length)) }
+  $o = "$(Get-Content '%(dir)s\o.txt' -Raw)$(Get-Content '%(dir)s\e.txt' -Raw)"
+  # a failed assertion ends the process (fail fast): the test's own "name.... OK" line decides
+  if ($o -match ([regex]::Escape($t) + '\.+ OK')) { "RESULT $t OK" } else { $f = $o -replace '\s+', ' '; "RESULT $t FAIL " + $f.Substring(0, [Math]::Min(300, $f.Length)) }
 }
 "DONE"
 """
@@ -1796,19 +1947,54 @@ foreach ($f in Get-ChildItem $root -Recurse -Filter *.t | Sort-Object FullName) 
 """
 
 
+# WinFsp's fsx port: mixed cached and uncached I/O on big files with big operations; close and
+# reopen at random; an extended attribute as the "file"; a named stream
+FSX_RUNS = [
+    ("cached+uncached", "-N 20000 -S 11 -C -F 4194304 -o 1048576"),
+    ("reopen", "-N 10000 -S 12 -c 40"),
+    ("ea", "-e -N 500 -S 13"),
+    ("stream", "-f fsxstream -N 10000 -S 14"),
+]
+
+FSX_PS = r"""
+$ErrorActionPreference = 'Continue'
+$work = '%(letter)s:\fsx'
+New-Item -ItemType Directory -Force $work | Out-Null
+Set-Location $work
+%(runs)s
+"DONE"
+"""
+
+
+def fsx_runs(vm, letter):
+    runs = "\n".join(
+        f"Remove-Item -Force \"$work\\f_{name}*\" -ErrorAction SilentlyContinue\n"
+        f"$o = & '{FST_GUEST}\\fsx\\fsx.exe' -q {args} f_{name} 2>&1 | Select-Object -Last 15\n"
+        f"\"FSXRESULT {name} $LASTEXITCODE\"; if ($LASTEXITCODE) {{ $o | ForEach-Object {{ \"FSXOUT {name} $_\" }} }}"
+        for name, args in FSX_RUNS)
+    code, out, err = vm.ps(FSX_PS % {"letter": letter, "runs": runs}, timeout=7200)
+    expect("DONE" in out, f"fsx didn't finish on {letter}:\n{out[-2000:]}\n{err[-1000:]}")
+    res = {}
+    for m in re.finditer(r"^FSXRESULT (\S+) (-?\d+)", out, re.M):
+        detail = "\n".join(l[len("FSXOUT ") + len(m.group(1)) + 1:] for l in out.splitlines() if l.startswith(f"FSXOUT {m.group(1)} "))
+        res[m.group(1)] = ("OK" if m.group(2) == "0" else "FAIL", detail)
+    return res
+
+
 def run_suite(vm, script, letter):
     code, out, err = vm.ps(script % {"dir": FST_GUEST, "letter": letter}, timeout=7200)
     expect("DONE" in out, f"the suite didn't finish on {letter}:\n{out[-2000:]}\n{err[-1000:]}")
     return out
 
 
-@test("T23", "winfsp-tests and winfstest (third-party Win32/NT file system suites) on NTFS on a WinLUKS volume, compared "
+@test("T23", "winfsp-tests, winfstest and WinFsp's fsx (third-party Win32/NT file system suites) on NTFS on a WinLUKS volume, compared "
       "test by test with NTFS on a plain disk: nothing that passes on the plain disk may fail on WinLUKS; chkdsk and the "
       "host find the volume consistent afterwards")
 def t23(ctx):
     vm = ctx.vm
     fetch_suite("fetch-fstests.sh", "fstests/winfstest/winfstest.exe")
-    vm.push_tree(os.path.join(ROOT, "build", "fstests"), FST_GUEST)
+    for sub in ("winfsp", "winfstest", "python", "fsx"):
+        vm.push_tree(os.path.join(ROOT, "build", "fstests", sub), f"{FST_GUEST}\\{sub}")
     # the embeddable Python only searches the paths its ._pth file lists
     vm.ps(f"$pth = Get-ChildItem '{FST_GUEST}\\python\\python3*._pth' | Select-Object -First 1; "
           f"Add-Content -LiteralPath $pth.FullName -Value '{FST_GUEST}\\winfstest'", check=True)
@@ -1831,13 +2017,18 @@ def t23(ctx):
         return res
 
     problems = []
-    for kind, script in (("winfsp", WINFSP_TESTS_PS), ("winfstest", WINFSTEST_PS)):
-        base = results(run_suite(vm, script, lb), kind)
-        mine = results(run_suite(vm, script, lw), kind)
+    for kind, script in (("winfsp", WINFSP_TESTS_PS), ("winfstest", WINFSTEST_PS), ("fsx", None)):
+        if kind == "fsx":
+            base, mine = fsx_runs(vm, lb), fsx_runs(vm, lw)
+        else:
+            base = results(run_suite(vm, script, lb), kind)
+            mine = results(run_suite(vm, script, lw), kind)
         ok_base = {k for k, v in base.items() if v[0] == "OK"}
         ok_mine = {k for k, v in mine.items() if v[0] == "OK"}
-        expect(len(ok_base) >= 50, f"{kind}: only {len(ok_base)} tests pass on the plain disk: the comparison would prove little")
+        expect(len(ok_base) >= {"winfsp": 40, "winfstest": 200, "fsx": len(FSX_RUNS)}[kind], f"{kind}: only {len(ok_base)} tests pass on the plain disk: the comparison would prove little")
         regress = sorted(ok_base - ok_mine)
+        for k in sorted(k for k in base if k not in ok_base):
+            log(f"{kind} {k} fails on the plain disk too (not compared): {base[k][1][:300]}")
         log(f"{kind}: {len(base)} tests; plain NTFS passes {len(ok_base)}, WinLUKS NTFS passes {len(ok_mine)}; "
             f"passing on plain only: {len(regress)}, on WinLUKS only: {len(ok_mine - ok_base)}")
         for k in regress:
