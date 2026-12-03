@@ -26,8 +26,9 @@ PS := /usr/bin/python3 vm/winrm_exec.py
 AUDIT := /usr/bin/python3 vm/kvm_audit.py
 
 # QEMU: q35 with KVM, OVMF, a TPM 2.0 (swtpm), an xHCI controller and PCIe root ports for hot-plugged
-# test disks; QMP on vm/qmp.sock; WinRM, RDP and VNC on 127.0.0.1 only.
-# $(call qemu,ARGS) starts swtpm and QEMU in the background.
+# test disks, S3/S4; QMP on vm/qmp.sock; WinRM, RDP and VNC on 127.0.0.1 only.
+# $(call qemu,ARGS) starts swtpm and QEMU in the background. WL_START_PAUSED=1 starts the
+# CPUs stopped (-S), so test disks can be plugged in before the firmware runs.
 OVMF := -drive if=pflash,format=raw,unit=0,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M
 INSTALL := -global driver=cfi.pflash01,property=secure,value=on $(OVMF).secboot.fd \
 	-drive id=cd_win,if=none,file=$(ISO),media=cdrom,readonly=on -device ide-cd,drive=cd_win,bus=ide.2,bootindex=2 \
@@ -39,6 +40,7 @@ swtpm socket --tpmstate dir=$(VM)/tpm --ctrl type=unixio,path=$(VM)/swtpm.sock -
 for i in {1..30}; do [ -S $(VM)/swtpm.sock ] && break; sleep 0.1; done
 [ -S $(VM)/swtpm.sock ] || { echo "swtpm did not start" >&2; exit 1; }
 qemu-system-x86_64 -name winvol -enable-kvm -machine q35,smm=on,accel=kvm \
+	-global ICH9-LPC.disable_s3=0 -global ICH9-LPC.disable_s4=0 \
 	-cpu host,hv_relaxed,hv_spinlocks=0x1fff,hv_vapic,hv_time,hv_vpindex,hv_synic,hv_stimer,hv_reset \
 	-smp 6,sockets=1,cores=6,threads=1 -m 8G $(1) -drive if=pflash,format=raw,unit=1,file=$(VM)/OVMF_VARS.fd \
 	-chardev socket,id=chrtpm,path=$(VM)/swtpm.sock -tpmdev emulator,id=tpm0,chardev=chrtpm -device tpm-crb,tpmdev=tpm0 \
@@ -48,7 +50,7 @@ qemu-system-x86_64 -name winvol -enable-kvm -machine q35,smm=on,accel=kvm \
 	-device pcie-root-port,id=rp1,chassis=1,slot=1 -device pcie-root-port,id=rp2,chassis=2,slot=2 \
 	-display vnc=127.0.0.1:0 -qmp unix:$(VM)/qmp.sock,server=on,wait=off -serial file:$(VM)/serial.log -rtc base=utc \
 	-msg timestamp=on -action shutdown=pause,panic=pause -D $(VM)/qemu.log -d guest_errors \
-	-daemonize -pidfile $(VM)/qemu.pid </dev/null 2>>$(VM)/qemu.stderr || {
+	-daemonize -pidfile $(VM)/qemu.pid $${WL_START_PAUSED:+-S} </dev/null 2>>$(VM)/qemu.stderr || {
 	kill $$(cat $(VM)/swtpm.pid) 2>/dev/null; exit 1; }
 endef
 

@@ -955,6 +955,22 @@ class VM:
         in a state where Windows Boot Manager can't unlock the BitLocker-protected system disk
         (0xc000000f at the recovery screen) until QEMU and swtpm restart."""
         res = [cd.crash(seed + i, p) for i, cd in enumerate(cache_disks)]
+        self._quit_qemu()
+        for cd in cache_disks:
+            cd.ctl("POWERON")
+        disks = dict(self.usb_args)
+        self.usb.clear()
+        self.usb_args.clear()
+        self.nvme_ports.clear()
+        run(["make", "-s", "-C", ROOT, "start"])
+        if not self.wait_boot(timeout):
+            raise RuntimeError("VM didn't come back after the power cut: " + self.diagnose("powercut"))
+        for ident, (image, kw) in disks.items():
+            self.attach(ident, image, **kw)
+        return res
+
+    def _quit_qemu(self):
+        """Stops and quits QEMU (no guest shutdown), then the TPM emulator."""
         pid_file = os.path.join(VM_DIR, "qemu.pid")
         pid = int(open(pid_file).read().strip()) if os.path.exists(pid_file) else None
         q = QMP()
@@ -977,18 +993,75 @@ class VM:
                 break
             time.sleep(0.5)
         run(["make", "-s", "-C", ROOT, "stop"], check=False)       # swtpm and pid files
-        for cd in cache_disks:
-            cd.ctl("POWERON")
+
+    # ---- system sleep ----
+
+    SUSPEND_PS = ("Add-Type -Namespace WL -Name Power -MemberDefinition "
+                  "'[DllImport(\"powrprof.dll\")] public static extern bool SetSuspendState(bool hibernate, bool force, bool noWakeEvents);'\n"
+                  "Start-Sleep 2\n[WL.Power]::SetSuspendState($false, $false, $false)\n")
+
+    @staticmethod
+    def encoded_ps(script):
+        import base64
+        return "powershell -NoProfile -NonInteractive -EncodedCommand " + base64.b64encode(script.encode("utf-16-le")).decode()
+
+    @staticmethod
+    def wait_status(want, timeout):
+        """Waits for one of QEMU's run states in want; returns the last state seen."""
+        deadline = time.time() + timeout
+        st = "?"
+        while time.time() < deadline:
+            try:
+                st = qmp("query-status")["status"]
+            except Exception:
+                st = "?"
+            if st in want:
+                return st
+            time.sleep(1)
+        return st
+
+    def suspend(self, seconds=20, timeout=600):
+        """Sleep (S3), as Start > Power > Sleep does it; a wake event after `seconds`."""
+        self.spawn(self.encoded_ps(self.SUSPEND_PS))
+        st = self.wait_status(("suspended",), 300)
+        if st != "suspended":
+            raise RuntimeError(f"the guest didn't go to sleep (QEMU status {st}): " + self.diagnose("sleep"))
+        log(f"guest asleep (S3) for {seconds} s")
+        time.sleep(seconds)
+        qmp("system_wakeup")
+        if not self.wait(timeout):
+            raise RuntimeError("the guest didn't wake up: " + self.diagnose("wake"))
+
+    def hibernate(self, keep=None, while_off=None, timeout=900):
+        """Hibernation (S4): Windows saves its memory to hiberfil.sys and powers off. QEMU, paused
+        at the power-off, is quit and while_off() runs (the machine is off: images can be read on
+        the host). QEMU starts again paused, the test disks in keep (default: all) are plugged in
+        before the firmware runs, like disks that stayed connected, and Windows resumes.
+        Returns {ident: (image, attach arguments)} of the disks left out."""
+        self.spawn("shutdown.exe /h")
+        st = self.wait_status(("shutdown",), 900)
+        if st != "shutdown":
+            raise RuntimeError(f"the guest didn't hibernate (QEMU status {st}): " + self.diagnose("hibernate"))
+        log("guest hibernated (S4) and powered off")
         disks = dict(self.usb_args)
+        self._quit_qemu()
         self.usb.clear()
         self.usb_args.clear()
         self.nvme_ports.clear()
-        run(["make", "-s", "-C", ROOT, "start"])
-        if not self.wait_boot(timeout):
-            raise RuntimeError("VM didn't come back after the power cut: " + self.diagnose("powercut"))
-        for ident, (image, kw) in disks.items():
+        if while_off:
+            while_off()
+        keep = set(disks) if keep is None else set(keep)
+        r = subprocess.run(["make", "-s", "-C", ROOT, "start"], env=dict(os.environ, WL_START_PAUSED="1"),
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
+        if r.returncode != 0:
+            raise RuntimeError("make start failed: " + r.stdout.decode(errors="replace")[-2000:])
+        for ident in sorted(keep):
+            image, kw = disks[ident]
             self.attach(ident, image, **kw)
-        return res
+        qmp("cont")
+        if not self.wait_boot(timeout):
+            raise RuntimeError("the guest didn't resume from hibernation: " + self.diagnose("resume"))
+        return {i: d for i, d in disks.items() if i not in keep}
 
     def wait_boot(self, timeout=900):
         """Waits for Windows after a reset. Now and then Windows Boot Manager stops at its

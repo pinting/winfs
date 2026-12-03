@@ -33,7 +33,9 @@ KVM, q35, 6 vCPUs, 8 GiB, OVMF, the TPM, a writeback qcow2 system disk, an xHCI 
 and two PCIe root ports for hot-plugged USB and NVMe test disks. QMP is on `vm/qmp.sock`;
 WinRM, RDP and VNC listen on 127.0.0.1 only. QEMU pauses instead of exiting when the guest
 powers off or panics (the harness decides what happens next) and logs guest errors to
-`vm/qemu.log`.
+`vm/qemu.log`. S3 and S4 are enabled, and `WL_START_PAUSED=1 make start` starts the CPUs
+stopped, so test disks can be plugged in before the firmware runs (resuming from
+hibernation).
 
 `vm/vm_ctl.py` (QMP, keys, screenshots), `vm/winrm_exec.py` (PowerShell in the guest) and
 `vm/kvm_audit.py` (can the host run the VM) control it by hand.
@@ -67,3 +69,5 @@ powers off or panics (the harness decides what happens next) and logs guest erro
 | T15 | `sc stop` refused while a volume is open, works when idle; the driver reloads | unload |
 | T16 | The whole suite under Driver Verifier (standard flags + I/O verification + low-resources simulation on winluks.sys); scan for bugchecks and analyze dumps with `cdb` | kernel hygiene |
 | T17 | Pagefile creation on our volume is refused | paging safety |
+| T18 | Closing from session 0 and from the desktop while Explorer shows the drive (Explorer's handles, proven with `fsx handles`, must not block the close) | desktop |
+| T19 | Hibernation (S4) with containers open and fsx running: Windows resumes with the volumes active and fsx consistent; files written just before a hibernation are on the disk while the machine is off (read on the host); a USB disk removed during hibernation is torn down cleanly while the other volume keeps working. Sleep (S3) the same way where the VM offers it (Windows' Basic Display Adapter disables S3 in this VM) | power transitions |

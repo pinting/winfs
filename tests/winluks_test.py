@@ -1372,6 +1372,142 @@ def verifier(vm, on, flags=None):
     return out
 
 
+
+# ---------------------------------------------------------------------------
+# T19 sleep and hibernation
+# ---------------------------------------------------------------------------
+
+def volume_states(status_text):
+    """{drive letter (or "-"): state} from "winluks status"."""
+    res, state = {}, None
+    for line in status_text.splitlines():
+        m = re.match(r"volume \d+: (\w+)", line.strip())
+        if m:
+            state = m.group(1)
+        m = re.match(r"drive:\s+(\S)", line.strip())
+        if m and state:
+            res[m.group(1)] = state
+            state = None
+    return res
+
+
+@test("T19", "sleep and hibernation with open volumes: S3 and S4 under file I/O with the disks connected; everything written "
+      "before hibernation is on the disk while the machine is off; a disk removed while hibernated goes away cleanly",
+      reboots=True, verifier=False)
+def t19(ctx):
+    vm = ctx.vm
+    code, out, _ = vm.ps("powercfg /hibernate on 2>&1 | Out-String; powercfg /a 2>&1 | Out-String -Width 200", timeout=300)
+    avail = out.split("not available")[0]
+    expect("Hibernate" in avail, f"the VM offers no hibernation (make start enables S4 in QEMU):\n{out}")
+    s3 = "Standby (S3)" in avail
+    if not s3:
+        # Windows' Basic Display Adapter (the VM's only display driver) disables S3
+        log("S3 isn't available in this VM (Windows: disabled by the display driver); testing hibernation only")
+    try:
+        t19_run(ctx, s3)
+    finally:
+        try:
+            # hibernation off again: with it, Fast Startup turns other tests' shutdowns into hibernations
+            vm.ps("powercfg /hibernate off", timeout=300)
+        except Exception as e:
+            log(f"couldn't turn hibernation off again: {e!r}")
+
+
+def t19_run(ctx, s3):
+    vm = ctx.vm
+    tree = make_tree(os.path.join(WORK, "tree"), ctx.seed)
+    vm.push_tree(os.path.join(WORK, "tree"), TREE_GUEST)
+    exp = {"tree/" + k: v for k, v in tree.items()}
+    cn = ctx.container("t19_ntfs", luks2(), 256 * MiB)
+    cx = ctx.container("t19_exfat", luks1("aes-xts-plain64", 512), 160 * MiB)
+    ctx.protect("t19 ntfs", cn.path)
+    ctx.protect("t19 exfat", cx.path)
+    nn = ctx.attach("t19n", cn.path, nvme=True)     # an internal disk
+    nx = ctx.attach("t19x", cx.path)                # a USB disk
+    ln, lx = ctx.letter(), ctx.letter()
+    ctx.open(f"disk{nn}", PW, f"--letter {ln}")
+    ctx.open(f"disk{nx}", PW, f"--letter {lx}")
+    vm.ps(f"format {ln}: /FS:NTFS /Q /Y; format {lx}: /FS:exFAT /Q /Y", timeout=900)
+    ctx.copy_tree(ln)
+    ctx.copy_tree(lx)
+    bugchecks = vm.bugchecks()
+
+    def boot_time():
+        code, out, _ = vm.ps("(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString('o')", timeout=120)
+        return out.strip()
+
+    def fsx_start(name, seed, ops):
+        vm.ps(f"Remove-Item {GUEST_DIR}\\t19_{name}_out.txt, {GUEST_DIR}\\t19_{name}_model.bin -ErrorAction SilentlyContinue")
+        return ctx.spawn_tool(f"{GUEST_DIR}\\fsx.exe fsx {ln}:\\{name}.bin {seed} {ops} 16777216 {GUEST_DIR}\\t19_{name}_model.bin",
+                              f"{GUEST_DIR}\\t19_{name}_out.txt")
+
+    def fsx_check(name, pid):
+        ctx.wait_pids([pid], 3600)
+        out = ctx.guest_text(f"{GUEST_DIR}\\t19_{name}_out.txt")
+        expect("FSX_OK" in out and
+               ctx.sha(f"{ln}:\\{name}.bin") == ctx.sha(f"{GUEST_DIR}\\t19_{name}_model.bin"),
+               f"fsx across the sleep failed:\n{out[-2000:]}")
+
+    def check_volumes(when, letters):
+        st = volume_states(ctx.status())
+        for l in letters:
+            expect(st.get(l) == "active", f"{l}: not active after {when}: {st}")
+        for l in letters:
+            expect(not compare_trees(tree, vm.guest_tree_hashes(f"{l}:\\tree")), f"{l}: files differ after {when}")
+
+    # 1. sleep (S3) while fsx runs on the NTFS volume
+    if s3:
+        pid = fsx_start("fsx1", ctx.seed + 1, 6000)
+        time.sleep(15)
+        expect(vm.alive(pid), "fsx ended before the sleep")
+        vm.suspend(seconds=20)
+        check_volumes("waking from sleep", (ln, lx))
+        fsx_check("fsx1", pid)
+        log("S3: volumes active, fsx consistent across the sleep")
+
+    # 2. hibernation (S4) while fsx runs, both disks stay connected
+    t_boot = boot_time()
+    pid = fsx_start("fsx2", ctx.seed + 2, 6000)
+    time.sleep(15)
+    expect(vm.alive(pid), "fsx ended before the hibernation")
+    vm.hibernate()
+    expect(boot_time() == t_boot, "Windows booted afresh instead of resuming from hibernation")
+    check_volumes("resuming from hibernation", (ln, lx))
+    fsx_check("fsx2", pid)
+    log("S4: resumed, volumes active, fsx consistent across the hibernation")
+
+    # 3. hibernation, and the USB disk is removed while the machine is off. Files written just
+    #    before (not flushed by anyone but the hibernation) must be on the disk.
+    ctx.copy_tree(lx, "tree2")
+    vm.ps(f"Set-Content -LiteralPath {ln}:\\after_s4.txt -Value 'written before the second hibernation'")
+    exp2 = dict(exp, **{"tree2/" + k: v for k, v in tree.items()})
+    left_out = vm.hibernate(keep=["t19n"], while_off=lambda: host_verify_exfat(cx, exp2))
+    expect("t19x" in left_out, "the USB disk was plugged in again")
+    expect(boot_time() == t_boot, "Windows booted afresh instead of resuming from hibernation")
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        st = volume_states(ctx.status())
+        if lx not in st:
+            break
+        time.sleep(3)
+    expect(lx not in st, f"the volume of the disk removed during hibernation is still there: {st}")
+    expect(st.get(ln) == "active", f"{ln}: not active after the other disk vanished: {st}")
+    expect(vm.bugchecks() == bugchecks, f"crash dumps appeared: {vm.bugchecks()}")
+    expect("written before" in ctx.guest_text(f"{ln}:\\after_s4.txt"), "file written before hibernation is gone")
+    ctx.expect_chkdsk(ln)
+
+    # 4. the removed disk comes back: everything written before the hibernation is there
+    nx = ctx.attach("t19x", cx.path)
+    ctx.open(f"disk{nx}", PW, f"--letter {lx}")
+    expect(not compare_trees(tree, vm.guest_tree_hashes(f"{lx}:\\tree2")), "files written before hibernation differ")
+    ctx.expect_chkdsk(lx)
+    vm.winluks("close --all", timeout=300)
+    expect("no containers are open" in ctx.status(), "volumes left open")
+    vm.detach_all()
+    host_verify_exfat(cx, exp2)
+    host_verify_ntfs(cn, exp, ignore=("fsx1.bin", "fsx2.bin", "after_s4.txt"))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--only")
