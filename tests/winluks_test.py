@@ -558,6 +558,38 @@ def t2(ctx):
     expect("detached-header" in ctx.status(), "status doesn't show the detached header")
     ctx.close(f"{letter}:")
 
+    # a detached header pointed at the wrong device (disk numbers shift when disks come and
+    # go): one with a file system or a partition table is refused, by the CLI and by the
+    # driver (CLI check skipped), and nothing on it changes
+    plain = plain_ntfs_disk(ctx, "t2plain", 64 * MiB, ctx.letter())
+    code, out, _ = vm.ps("(Get-Disk | Where-Object SerialNumber -like '*T2PLAIN*').Number", timeout=120)
+    np_ = int(out.strip().splitlines()[-1])
+    before = hashlib.sha256(open(plain, "rb").read()).hexdigest()
+    for dev, what in ((f"disk{np_}p1", "an NTFS partition"), (f"disk{np_}", "a partitioned whole disk")):
+        rc, out = vm.winluks(f"open {dev} --header {GUEST_DIR}\\t2_header.img --no-letter", passphrase=PW)
+        expect(rc == 3 and "not the data of this container" in out, f"detached header on {what}: exit code {rc}:\n{out}")
+        if dev.endswith("p1"):
+            log(f"detached header on {what}: refused by the CLI")
+            continue   # mounted: the driver's exclusive open would fail as busy before its own check
+        rc, out = vm.winluks(f"open {dev} --header {GUEST_DIR}\\t2_header.img --no-letter", passphrase=PW,
+                             env={"WINLUKS_TEST_SKIP_DEVICE_CHECK": "1"})
+        expect(rc != 0 and "partition table, a file system or another container" in out,
+               f"the driver opened {what} with a detached header: exit code {rc}:\n{out}")
+        log(f"detached header on {what}: refused by the CLI and by the driver")
+    expect("no containers are open" in ctx.status(), "a refused open left a volume behind")
+    vm.detach("t2plain")
+    expect(hashlib.sha256(open(plain, "rb").read()).hexdigest() == before, "a refused open changed the disk")
+    os.unlink(plain)
+
+    # PARTUUID=: the GPT partition's own GUID, stable when disk numbers change
+    code, out, _ = vm.ps(f"(Get-Partition -DiskNumber {nd} -PartitionNumber {names.index('good') + 1}).Guid", timeout=120, check=True)
+    guid = out.strip().splitlines()[-1].strip("{}")
+    vol, l, out = ctx.open(f"PARTUUID={guid}", PW, f"--letter {letter}")
+    expect(ctx.sha(f"{letter}:\\check.txt") == h_check, "opened by PARTUUID=, but the data is wrong")
+    ctx.close(f"{letter}:")
+    rc, out = vm.winluks("open PARTUUID=01234567-89ab-cdef-0123-456789abcdef --no-letter", passphrase=PW)
+    expect(rc != 0, f"open by an unknown PARTUUID: exit code {rc}")
+
     rc, out = vm.winluks("open")
     expect(rc == 1, f"open without a device: exit code {rc}, expected 1")
     rc, out = vm.winluks("open diskX9 --bogus")
@@ -1883,6 +1915,81 @@ def t22(ctx):
               "reg add 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\kernel' /v obcaseinsensitive /t REG_DWORD /d 1 /f; "
               f"secedit /configure /db '{IFS_GUEST}\\secedit.sdb' /cfg '{IFS_GUEST}\\secedit.inf' /overwrite /quiet", timeout=600)
         vm.reboot(timeout=900)
+
+
+# ---------------------------------------------------------------------------
+# HLK DiskIO (the I/O engine of the HLK's Disk Stress and Disk Verification jobs)
+# ---------------------------------------------------------------------------
+
+HLK_GUEST = "C:\\hlkstorage"
+# apv: alternating patterns 0xAA/0x55 written and verified; xv: random write and verify;
+# sv: sequential write and verify. bfs (butterfly seeks) verifies nothing and doesn't end,
+# but without it DiskIO 2.2.2098 makes an empty test case and moves no data: it runs last and
+# is stopped when it starts. /t is per scenario.
+DISKIO_SCENARIOS = "apv;xv;sv;bfs"
+DISKIO_SECONDS = 120
+
+
+@test("T24", "HLK DiskIO (the engine of the HLK's Disk Stress and Disk Verification jobs; it takes only PnP disks or "
+      "shares, so through a loopback SMB share): alternating-pattern, random and sequential write-and-verify on NTFS on a "
+      "WinLUKS volume at 64 KiB QD8 and 4 KiB QD32; no data corruption; chkdsk and the host find NTFS consistent")
+def t24(ctx):
+    vm = ctx.vm
+    fetch_suite("fetch-hlk-storage.sh", "hlk-storage/bin/WTTlogcm.dll")
+    vm.push_tree(os.path.join(ROOT, "build", "hlk-storage", "bin"), HLK_GUEST)
+    ln = ctx.letter()
+    cn = ctx.container("t24n", luks2("aes-xts-plain64", 512, 512), 1536 * MiB)
+    ctx.protect(cn.name, cn.path)
+    nn = ctx.attach("t24n", cn.path, nvme=True)
+    ctx.open(f"disk{nn}", PW, f"--letter {ln}")
+    vm.ps(f"format {ln}: /FS:NTFS /Q /Y /V:DISKIO", timeout=900, check=True)
+    bugchecks = vm.bugchecks()
+
+    problems = []
+    vm.ps(f"$ErrorActionPreference = 'Stop'; Remove-SmbShare -Name wldiskio -Force -ErrorAction SilentlyContinue; "
+          f"New-Item -ItemType Directory -Force {ln}:\\dio | Out-Null; "
+          f"New-SmbShare -Name wldiskio -Path {ln}:\\dio -FullAccess Everyone | Out-Null", timeout=300, check=True)
+    for i, (letter, what, args) in enumerate(((ln, "NTFS, 512-byte sectors", "/b 64KB /q 8"), (ln, "NTFS, 512-byte sectors", "/b 4KB /q 32"))):
+        outf = f"{HLK_GUEST}\\diskio_{i}.txt"
+        vm.run_interactive(f"cd /d {HLK_GUEST} && DiskIO.exe /d \\\\localhost\\wldiskio\\ {args} /t {DISKIO_SECONDS} "
+                           f"/c {DISKIO_SCENARIOS} > {outf} 2>&1", wait=False)
+        deadline = time.time() + 3 * DISKIO_SECONDS + 900
+        while True:
+            time.sleep(10)
+            out = ctx.guest_text(outf)
+            if "Start Test: Butterfly" in out or "Results:" in out or "Unhandled Exception" in out:
+                break
+            if time.time() > deadline:
+                break
+        vm.ps("Stop-Process -Name DiskIO -Force -ErrorAction SilentlyContinue", timeout=60)
+        rc = "stopped at the butterfly seeks" if "Start Test: Butterfly" in out else "ended"
+        out = ctx.guest_text(outf)
+        passed = len(re.findall(r"Result: Pass", out))
+        failed = re.findall(r"^.*(?:Result: Fail|Data corruption|mismatch|Unhandled Exception).*$", out, re.M | re.I)
+        chosen = re.findall(r"^T\d+ (?:File|Choosing|Volume) .*$", out, re.M)
+        log(f"DiskIO on {letter}: ({what}, {args}): exit {rc}, {passed} test step(s) passed, {len(failed)} failure line(s); "
+            + "; ".join(l.strip()[:120] for l in chosen[:2]))
+        bw = re.findall(r"Bandwidth: ([\d.]+) MB/s", out)
+        if bw:
+            log(f"  bandwidths (MB/s): {', '.join(f'{float(b):.0f}' for b in bw)}")
+        moved = sum(int(b) for b in re.findall(r"(\d+) bytes transfered", out))
+        log(f"  {moved >> 20} MiB moved")
+        if moved < 1 << 30:
+            failed.append(f"DiskIO moved only {moved} bytes")
+        if failed or passed < 5:
+            problems.append(f"{letter}: ({what}): {passed} passed; " + " | ".join(l.strip()[:300] for l in failed[:10])
+                            + ("" if failed else f"\n{out[-2500:]}"))
+    expect(vm.bugchecks() == bugchecks, f"crash dumps appeared: {vm.bugchecks()}")
+    vm.ps(f"Remove-SmbShare -Name wldiskio -Force; Get-ChildItem {ln}:\\dio -ErrorAction SilentlyContinue | Remove-Item -Force", timeout=300)
+    ctx.expect_chkdsk(ln)
+    ctx.close(f"{ln}:")
+    vm.detach_all()
+    out = os.path.join(WORK, "t24_dec.img")
+    cn.decrypt_to(out)
+    good, txt = ntfs_check(out)
+    os.unlink(out)
+    expect(good, f"ntfsfix -n finds the NTFS volume damaged after DiskIO:\n{txt[-2000:]}")
+    expect(not problems, "DiskIO found problems:\n" + "\n".join(problems))
 
 
 # ---------------------------------------------------------------------------
