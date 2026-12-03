@@ -64,8 +64,13 @@ func (q *Conn) Cmd(name string, args Args) (json.RawMessage, error) {
 		msg["arguments"] = args
 	}
 	b, _ := json.Marshal(msg)
-	// dump-guest-memory of a 16 GiB guest takes a while
-	_ = q.c.SetDeadline(time.Now().Add(15 * time.Minute))
+	// a QEMU that doesn't answer within this is hung (its main loop is blocked); dumping the
+	// memory of a big guest takes a while
+	limit := 2 * time.Minute
+	if name == "dump-guest-memory" {
+		limit = 15 * time.Minute
+	}
+	_ = q.c.SetDeadline(time.Now().Add(limit))
 	if _, err := q.c.Write(append(b, '\n')); err != nil {
 		return nil, err
 	}

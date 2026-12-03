@@ -130,6 +130,36 @@ func (m *Machine) Diagnose(tag string) string {
 	return fmt.Sprintf("QEMU status %s, screenshot %s", string(st), shot)
 }
 
+// Hung reports whether QEMU runs but doesn't answer on QMP (its main loop is blocked: the
+// guest is unreachable too).
+func (m *Machine) Hung() bool {
+	return m.Running() && m.Status() == "?"
+}
+
+// Recover kills QEMU (hung, or with a guest that doesn't answer) and boots a fresh one. The
+// test disks are dropped: the test that hung is over.
+func (m *Machine) Recover(timeout time.Duration) error {
+	shot := m.Diagnose("recover")
+	if pid := m.pid(); pid > 0 {
+		_ = syscall.Kill(pid, syscall.SIGKILL) // a blocked main loop ignores SIGTERM
+		for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(500 * time.Millisecond) {
+			if syscall.Kill(pid, 0) != nil {
+				break
+			}
+		}
+	}
+	_ = m.make("stop") // swtpm and pid files
+	m.disks = map[string]*Disk{}
+	m.BootRecoveries = append(m.BootRecoveries, "QEMU killed and restarted ("+shot+")")
+	if err := m.make("start"); err != nil {
+		return err
+	}
+	if !m.WaitBoot(timeout) {
+		return fmt.Errorf("VM didn't come back after QEMU was restarted: %s", m.Diagnose("recover2"))
+	}
+	return nil
+}
+
 // quitQEMU stops and quits QEMU (no guest shutdown), then the TPM emulator.
 func (m *Machine) quitQEMU() {
 	pid := m.pid()

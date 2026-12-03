@@ -159,8 +159,20 @@ func (e *Env) runOne(i Instance, label string) Result {
 		i.Test.Run(c)
 	}()
 	var problems []string
-	if !e.VM.Guest.Wait(15 * time.Minute) {
+	vmOK := true
+	switch {
+	case e.VM.Hung():
+		problems = append(problems, "QEMU hung (no answer on QMP)")
+		vmOK = false
+	case !e.VM.Guest.Wait(15 * time.Minute):
 		problems = append(problems, "VM unreachable: "+e.VM.Diagnose("unreachable"))
+		vmOK = false
+	}
+	if !vmOK {
+		// the next test needs a working VM
+		if err := e.VM.Recover(15 * time.Minute); err != nil {
+			problems = append(problems, "recovering the VM: "+err.Error())
+		}
 	} else {
 		problems = append(problems, c.cleanup()...)
 		var fresh []string

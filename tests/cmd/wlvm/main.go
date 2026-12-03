@@ -8,15 +8,18 @@
 //	wlvm status | kvm              QEMU's run state, KVM acceleration
 //	wlvm key [QCODE] | combo QCODE...  | type TEXT
 //	wlvm screen [--out F] [--no-ocr]   screendump (and OCR with tesseract)
-//	wlvm powerdown | quit
+//	wlvm powerdown | quit | qmp COMMAND [JSON]
 //	wlvm audit                     /dev/kvm runs guest code; tools and firmware installed
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"image"
+	"image/png"
 	"io"
 	"os"
 	"os/exec"
@@ -40,6 +43,7 @@ const usage = `usage: wlvm [--sock QMP_SOCKET] COMMAND [ARGS]
   type TEXT                    type text (US layout)
   screen [--out F] [--no-ocr]  save a screendump (PPM) and OCR it with tesseract
   powerdown | quit             ACPI power button | stop QEMU at once
+  qmp COMMAND [JSON]           any QMP command (e.g. system_reset, cont, query-block)
   audit                        check /dev/kvm and the host's tools and firmware
 `
 
@@ -117,6 +121,17 @@ func run(sock, cmd string, args []string) (int, error) {
 		return 0, typeText(sock, args[0])
 	case "screen":
 		return 0, screen(sock, args)
+	case "qmp":
+		if len(args) < 1 || len(args) > 2 {
+			return 2, errors.New("qmp needs a command and optionally its arguments as JSON")
+		}
+		var a qmp.Args
+		if len(args) == 2 {
+			if err := json.Unmarshal([]byte(args[1]), &a); err != nil {
+				return 2, fmt.Errorf("arguments: %w", err)
+			}
+		}
+		return 0, printQMP(sock, args[0], a)
 	}
 	return 2, fmt.Errorf("unknown command %q (wlvm --help)", cmd)
 }
@@ -252,14 +267,26 @@ func typeText(sock, text string) error {
 
 func screen(sock string, args []string) error {
 	fs := flag.NewFlagSet("screen", flag.ContinueOnError)
-	out := fs.String("out", filepath.Join(os.TempDir(), "vm_screen.ppm"), "where to save the screendump")
+	out := fs.String("out", filepath.Join(os.TempDir(), "vm_screen.png"), "where to save the screendump (.png or .ppm)")
 	noOCR := fs.Bool("no-ocr", false, "don't run tesseract")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	abs, _ := filepath.Abs(*out)
-	if err := qmp.Call(sock, "screendump", qmp.Args{"filename": abs}, nil); err != nil {
+	asPNG := strings.HasSuffix(abs, ".png")
+	dump := abs
+	if asPNG {
+		dump = strings.TrimSuffix(abs, ".png") + ".ppm"
+	}
+	if err := qmp.Call(sock, "screendump", qmp.Args{"filename": dump}, nil); err != nil {
 		return err
+	}
+	if asPNG {
+		err := ppmToPNG(dump, abs)
+		os.Remove(dump)
+		if err != nil {
+			return err
+		}
 	}
 	st, err := os.Stat(abs)
 	if err != nil {
@@ -276,4 +303,58 @@ func screen(sock string, args []string) error {
 	fmt.Println("--- OCR ---")
 	fmt.Println(strings.TrimSpace(string(text)))
 	return nil
+}
+
+// ppmToPNG converts QEMU's screendump (binary PPM, P6, maxval 255) to PNG.
+func ppmToPNG(in, out string) error {
+	b, err := os.ReadFile(in)
+	if err != nil {
+		return err
+	}
+	var w, h, maxval int
+	var hdr int
+	fields := 0
+	for i := 2; i < len(b) && fields < 3; {
+		for i < len(b) && (b[i] == ' ' || b[i] == '\n' || b[i] == '\r' || b[i] == '\t') {
+			i++
+		}
+		if i < len(b) && b[i] == '#' {
+			for i < len(b) && b[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		n := 0
+		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+			n = n*10 + int(b[i]-'0')
+			i++
+		}
+		switch fields {
+		case 0:
+			w = n
+		case 1:
+			h = n
+		case 2:
+			maxval = n
+		}
+		fields++
+		hdr = i + 1
+	}
+	if !bytes.HasPrefix(b, []byte("P6")) || maxval != 255 || w <= 0 || h <= 0 || len(b) < hdr+3*w*h {
+		return fmt.Errorf("%s isn't a PPM screendump", in)
+	}
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	px := b[hdr:]
+	for i := 0; i < w*h; i++ {
+		img.Pix[4*i], img.Pix[4*i+1], img.Pix[4*i+2], img.Pix[4*i+3] = px[3*i], px[3*i+1], px[3*i+2], 255
+	}
+	f, err := os.Create(out)
+	if err != nil {
+		return err
+	}
+	if err := png.Encode(f, img); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }
