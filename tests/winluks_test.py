@@ -61,6 +61,22 @@ def test(name, title, reboots=False, verifier=True):
     return reg
 
 
+# Writes out modified pages and drops the standby list (what "winluks uninstall" does when the stop is pending)
+PURGE_STANDBY_PS = r"""
+Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+public static class WlPurge {
+  [DllImport("ntdll.dll")] public static extern int NtSetSystemInformation(int c, ref int i, int l);
+  [DllImport("ntdll.dll")] public static extern int RtlAdjustPrivilege(int p, bool e, bool t, out bool w);
+}
+'@
+$wasOn = $false
+[WlPurge]::RtlAdjustPrivilege(13, $true, $false, [ref]$wasOn) | Out-Null
+$c = 3; [WlPurge]::NtSetSystemInformation(80, [ref]$c, 4) | Out-Null
+$c = 4; [WlPurge]::NtSetSystemInformation(80, [ref]$c, 4) | Out-Null
+"""
+
+
 # ---------------------------------------------------------------------------
 # Test context
 # ---------------------------------------------------------------------------
@@ -118,6 +134,14 @@ class Ctx:
     def protect(self, desc, image, offset=0, length=DATA_OFFSET):
         """The header area must be byte-for-byte unchanged when the test ends."""
         self.protected.append((desc, image, offset, length, region_sha256(image, offset, length)))
+
+    def rewrite_header(self, path, fn):
+        """Checks a protected image's header, rewrites its LUKS2 JSON with fn, and protects the new header."""
+        for e in [e for e in self.protected if e[1] == path]:
+            self.protected.remove(e)
+            expect(region_sha256(path, e[2], e[3]) == e[4], f"LUKS header changed: {e[0]}")
+            rewrite_json(path, fn)
+            self.protect(e[0] + " (rewritten)", path, e[2], e[3])
 
     def done_with(self, path):
         """Checks the header of a protected image, then deletes the image."""
@@ -243,10 +267,17 @@ class Ctx:
             self.driver_log_text = f"(couldn't read the driver log: {e})"
         try:
             # every test must leave nothing behind: the idle driver unloads (a leaked device
-            # object, e.g. a file system still mounted on a closed volume, keeps it in STOP_PENDING)
-            code, out, _ = self.vm.ps("sc.exe stop winluks | Out-Null; for ($i = 0; $i -lt 30; $i++) { "
-                                      "$s = (sc.exe query winluks | Select-String STATE); if ($s -match 'STOPPED') { break }; Start-Sleep 1 }; "
-                                      "\"DRIVER_STATE: $s\"", timeout=120)
+            # object, e.g. a file system still mounted on a closed volume, keeps it in STOP_PENDING).
+            # Pages the memory manager still caches for files of a closed volume hold its device
+            # object too (harmless, and "winluks uninstall" releases them the same way): drop the
+            # standby list before calling it a leak.
+            wait = ("for ($i = 0; $i -lt 15; $i++) { $s = (sc.exe query winluks | Select-String STATE); "
+                    "if ($s -match 'STOPPED') { break }; Start-Sleep 1 }; \"DRIVER_STATE: $s\"")
+            code, out, _ = self.vm.ps("sc.exe stop winluks | Out-Null; " + wait, timeout=120)
+            if "STOPPED" not in out:
+                code, out, _ = self.vm.ps(PURGE_STANDBY_PS + wait, timeout=120)
+                if "STOPPED" in out:
+                    log("the driver unloaded once the standby list was purged (cached pages of a closed volume)")
             if "STOPPED" not in out:
                 problems.append(f"the idle driver didn't unload (leaked device object?): {out.strip()}")
         except Exception as e:
@@ -1154,19 +1185,21 @@ def t14(ctx):
         expect(ctx.sha(f"{letter}:\\big.bin") == hashlib.sha256(files["big.bin"]).hexdigest(), "data damaged by TRIM")
         ctx.close(f"{letter}:")
         vm.detach("t14")
-        log(f"TRIM allowed={allow}: unmap operations {u0} -> {u1}")
+        # (QEMU's NVMe device doesn't count deallocations in unmap_operations: the image shows them)
+        z_after = zero_blocks(c.path)
+        log(f"TRIM allowed={allow}: unmap operations {u0} -> {u1}, zero 4 KiB blocks in the image {z_before} -> {z_after}")
         if allow:
-            expect(u1 > u0, "TRIM was allowed but nothing reached the disk")
-            z_after = zero_blocks(c.path)
-            log(f"zero 4 KiB blocks in the image: {z_before} -> {z_after}")
-            expect(z_after - z_before >= 64 * MiB // 4096 // 2, f"the trimmed file's blocks weren't discarded on the disk ({z_before} -> {z_after} zero blocks)")
+            expect(trims > 0, "TRIM was allowed but the volume passed none down")
+            expect(z_after - z_before >= 64 * MiB // 4096 // 2,
+                   f"the trimmed file's blocks weren't discarded on the disk ({z_before} -> {z_after} zero blocks)")
         else:
             expect(trims == 0, f"the volume passed {trims} TRIM requests down although discards weren't allowed")
-            expect(u1 == u0, f"TRIM reached the disk although discards weren't allowed ({u0} -> {u1})")
+            expect(u1 == u0 and z_after <= z_before, f"TRIM reached the disk although discards weren't allowed "
+                                                      f"(unmaps {u0} -> {u1}, zero blocks {z_before} -> {z_after})")
     host_verify_ntfs(c, {k: hashlib.sha256(v).hexdigest() for k, v in files.items()})
 
     # the persistent allow-discards flag in the LUKS2 header
-    rewrite_json(c.path, lambda js: js["config"].__setitem__("flags", ["allow-discards"]))
+    ctx.rewrite_header(c.path, lambda js: js["config"].__setitem__("flags", ["allow-discards"]))
     n = ctx.attach("t14", c.path)
     ctx.open(f"disk{n}", PW, f"--letter {letter}")
     expect("discards" in ctx.status(), "the header's persistent allow-discards flag was ignored")
