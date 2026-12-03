@@ -179,7 +179,9 @@ func (g *Guest) Alive(pid int) bool {
 
 // HoldOpen starts a process that holds a file open (sharing read/write); returns its PID.
 func (g *Guest) HoldOpen(path string, d time.Duration) (int, error) {
-	pid, err := g.Spawn(fmt.Sprintf(`powershell -NoProfile -WindowStyle Hidden -Command "$f=[IO.File]::Open('%s','OpenOrCreate','ReadWrite','ReadWrite'); Start-Sleep %d"`,
+	// a failed open ends the process (by default PowerShell would go on to the sleep); .NET
+	// Framework's File.Open refuses device paths: raw volumes are held with blktest hold
+	pid, err := g.Spawn(fmt.Sprintf(`powershell -NoProfile -WindowStyle Hidden -Command "try { $f=[IO.File]::Open('%s','OpenOrCreate','ReadWrite','ReadWrite') } catch { exit 3 }; Start-Sleep %d"`,
 		path, int(d.Seconds())))
 	if err != nil {
 		return 0, err
@@ -187,7 +189,10 @@ func (g *Guest) HoldOpen(path string, d time.Duration) (int, error) {
 	for i := 0; i < 30; i++ {
 		out := strings.TrimSpace(g.Out(fmt.Sprintf("(Get-Process -Id %d -ErrorAction SilentlyContinue).HandleCount", pid), time.Minute))
 		if _, err := strconv.Atoi(out); err == nil && out != "" {
-			time.Sleep(2 * time.Second) // give it time to open the file
+			time.Sleep(3 * time.Second) // give it time to open the file
+			if !g.Alive(pid) {
+				return 0, fmt.Errorf("couldn't open %s to hold it", path)
+			}
 			return pid, nil
 		}
 		time.Sleep(time.Second)

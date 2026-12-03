@@ -78,3 +78,22 @@ func head[T any](s []T, n int) []T {
 
 // sectorOf is the sector size of a volume on a disk: the larger of the two.
 func sectorOf(ct *luks.Container, diskSector int) int { return max(ct.Sector, diskSector) }
+
+// holdRaw starts a process that keeps the raw device open for reading and writing (blktest
+// hold) and returns its pid once the handle is open.
+func holdRaw(c *harness.Ctx, dev, name string) int {
+	out := c.Tool(name + "_hold.txt")
+	pid := c.Spawn(fmt.Sprintf("%s hold %s 600", c.Tool("blktest.exe"), dev), out)
+	for i := 0; i < 60; i++ {
+		text := c.Text(out)
+		if strings.Contains(text, "HOLDING") {
+			return pid
+		}
+		if strings.Contains(text, "HOLD_FAILED") || !c.G.Alive(pid) {
+			c.Fatalf("couldn't hold %s open: %s", dev, text)
+		}
+		time.Sleep(time.Second)
+	}
+	c.Fatalf("holding %s open: no answer", dev)
+	return 0
+}

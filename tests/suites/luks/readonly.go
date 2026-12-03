@@ -83,6 +83,10 @@ func readonlyTrim(c *harness.Ctx) {
 		mapFile := c.Tool("l9_map.txt")
 		runBlk(c, fmt.Sprintf("TRIM allowed=%v", allow), guesttools.BlkRun{Device: guesttools.VolumeDevice(vol), Seed: s, Epochs: epochs,
 			IOs: ios, Threads: 4, MaxSectors: maxSectors, Trims: trims, MapOut: mapFile, Flags: guesttools.DefaultVerify})
+		// a TRIM that doesn't waive zeros on later reads is refused: decrypted, trimmed sectors
+		// are garbage, whatever the disk below does
+		out := c.PS(fmt.Sprintf("& %s trim %s 0 1048576 0", c.Tool("blktest.exe"), guesttools.VolumeDevice(vol)), 0).Stdout
+		c.Expect(strings.Contains(out, "TRIM_FAILED"), "a TRIM asking for zeros afterwards wasn't refused: %s", out)
 		got := trimCount(c.Status())
 		mapText := c.Text(mapFile)
 		c.Close(fmt.Sprint(vol))

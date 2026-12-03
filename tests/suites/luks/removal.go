@@ -19,7 +19,7 @@ import (
 func init() {
 	harness.Register(harness.Test{ID: "L7", Name: "surprise-removal", Layer: harness.LayerLUKS, Run: surpriseRemoval,
 		Title: "surprise removal under raw write load: the volume is torn down, the writer gets errors, every acknowledged " +
-			"epoch is on the disk; a raw handle keeps safe removal from going ahead"})
+			"epoch is on the disk; a program with the raw volume open keeps safe removal and a close without --force from going ahead"})
 }
 
 func surpriseRemoval(c *harness.Ctx) {
@@ -30,14 +30,18 @@ func surpriseRemoval(c *harness.Ctx) {
 	n := c.Attach("l7", ct.Path, harness.DiskOpts{Removable: true})
 	vol := c.Open(fmt.Sprintf("disk%d", n), pw, "--no-letter").Volume
 
-	// safe removal with a raw handle open on the volume is vetoed; the volume stays usable
-	holder, err := c.G.HoldOpen(guesttools.VolumeDevice(vol), 10*time.Minute)
-	c.Must(err, "holding the volume open")
+	// a program with the raw volume open (no file system to refuse the lock) vetoes safe
+	// removal, and a close without --force; the volume stays usable
+	holder := holdRaw(c, guesttools.VolumeDevice(vol), "l7")
 	out := c.PS(c.Tool("ejector.exe")+" "+vm.SerialOf("l7"), 0).Stdout
-	c.Expect(strings.Contains(out, "EJECT_VETOED"), "safe removal wasn't vetoed with a raw handle open:\n%s", out)
+	c.Expect(strings.Contains(out, "EJECT_VETOED"), "safe removal wasn't vetoed with the raw volume open:\n%s", out)
 	c.Expect(strings.Contains(c.Status(), "active"), "the volume went away although the removal was vetoed")
+	out = c.CloseRC(fmt.Sprint(vol), false, 4)
+	c.Expect(strings.Contains(out, "in use"), "close of a raw volume in use: %s", out)
+	c.Expect(strings.Contains(c.Status(), "active"), "the volume closed although a program had it open")
 	c.G.Kill(holder)
-	checkPattern(c, "after a vetoed removal", vol, seed, payload)
+	time.Sleep(2 * time.Second)
+	checkPattern(c, "after a vetoed removal and close", vol, seed, payload)
 
 	ack := c.Tool("l7_ack.txt")
 	c.PS("Remove-Item "+ack+" -ErrorAction SilentlyContinue", 0)

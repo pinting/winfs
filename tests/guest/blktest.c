@@ -34,6 +34,15 @@
  *   blktest info <device>
  *       Prints the size and sector size.
  *
+ *   blktest trim <device> <offset> <length> <flags>
+ *       One TRIM request (DSM flags in hex, e.g. 0 or 40000000 for "no zeros needed"); prints
+ *       TRIM_OK or TRIM_FAILED <error>.
+ *
+ *   blktest hold <device> <seconds> [ro]
+ *       Opens the device for reading and writing (or only reading), sharing both, without
+ *       locking it, prints HOLDING and keeps the handle for <seconds>: a program with the raw
+ *       volume open, as safe removal and close must see it.
+ *
  *   blktest bench <device> <MiB> <block KiB> <queue depth> [random]
  *       Writes, then reads, the first <MiB> MiB in <block KiB> requests with <queue depth> in
  *       flight (sequentially, or at random block-aligned offsets) and prints MB/s. Destroys data.
@@ -55,6 +64,10 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdbool.h>
+
+#ifndef DEVICE_DSM_FLAG_TRIM_BYPASS_RZAT
+#define DEVICE_DSM_FLAG_TRIM_BYPASS_RZAT 0x40000000
+#endif
 #include <string.h>
 
 #define UNIT 512
@@ -411,7 +424,7 @@ static void do_trims(extent* t, LONG n) {
         memset(&in, 0, sizeof(in));
         in.a.Size = sizeof(in.a);
         in.a.Action = DeviceDsmAction_Trim;
-        in.a.Flags = 0;
+        in.a.Flags = DEVICE_DSM_FLAG_TRIM_BYPASS_RZAT; // the content is undefined afterwards: no zeros needed
         in.a.DataSetRangesOffset = offsetof(__typeof__(in), r);
         in.a.DataSetRangesLength = sizeof(in.r);
         in.r.StartingOffset = (LONGLONG)(t[i].start * sector_size);
@@ -996,6 +1009,50 @@ int wmain(int argc, wchar_t** argv) {
     if (argc == 3 && !wcscmp(argv[1], L"info")) {
         open_device(argv[2]);
         printf("SIZE %llu SECTOR %lu\n", (unsigned long long)dev_size, sector_size);
+        return 0;
+    }
+
+    if (argc == 6 && !wcscmp(argv[1], L"trim")) {
+        struct {
+            DEVICE_MANAGE_DATA_SET_ATTRIBUTES a;
+            DEVICE_DATA_SET_RANGE r;
+        } in;
+        DWORD ret;
+        HANDLE h = CreateFileW(argv[2], GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+
+        if (h == INVALID_HANDLE_VALUE) {
+            printf("TRIM_FAILED open %lu\n", GetLastError());
+            return 1;
+        }
+        memset(&in, 0, sizeof(in));
+        in.a.Size = sizeof(in.a);
+        in.a.Action = DeviceDsmAction_Trim;
+        in.a.Flags = (DWORD)wcstoul(argv[5], NULL, 16);
+        in.a.DataSetRangesOffset = offsetof(__typeof__(in), r);
+        in.a.DataSetRangesLength = sizeof(in.r);
+        in.r.StartingOffset = (LONGLONG)_wcstoui64(argv[3], NULL, 10);
+        in.r.LengthInBytes = _wcstoui64(argv[4], NULL, 10);
+        if (DeviceIoControl(h, IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES, &in, sizeof(in), NULL, 0, &ret, NULL))
+            printf("TRIM_OK\n");
+        else
+            printf("TRIM_FAILED %lu\n", GetLastError());
+        CloseHandle(h);
+        return 0;
+    }
+
+    if ((argc == 4 || argc == 5) && !wcscmp(argv[1], L"hold")) {
+        bool ro = argc == 5 && !wcscmp(argv[4], L"ro");
+        HANDLE h = CreateFileW(argv[2], GENERIC_READ | (ro ? 0 : GENERIC_WRITE), FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                               OPEN_EXISTING, 0, NULL);
+
+        if (h == INVALID_HANDLE_VALUE) {
+            printf("HOLD_FAILED %lu\n", GetLastError());
+            return 1;
+        }
+        printf("HOLDING\n");
+        fflush(stdout);
+        Sleep((DWORD)wcstoul(argv[3], NULL, 10) * 1000);
+        CloseHandle(h);
         return 0;
     }
 
