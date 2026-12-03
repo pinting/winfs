@@ -15,6 +15,8 @@
  *       Flags: --verify-start  check the whole device against generation 0 first
  *              --verify-end    check the whole device at the end
  *              --no-flush      don't flush after each epoch (acklog is then meaningless)
+ *              --fresh         the initial content is unknown (e.g. a file system was there):
+ *                              only units written by this run are checked
  *       map_out gets the final generation of every unit, run-length encoded: "start count gen"
  *       (gen 4294967295: trimmed, content undefined).
  *
@@ -476,7 +478,7 @@ static int do_run(int argc, wchar_t** argv) {
     int nthreads = _wtoi(argv[5]);
     const wchar_t* acklog = argv[8];
     const wchar_t* map_out = argv[9];
-    bool verify_start = false, verify_end = false, flush = true;
+    bool verify_start = false, verify_end = false, flush = true, fresh = false;
     worker w[MAX_THREADS];
     HANDLE th[MAX_THREADS], dones[MAX_THREADS], ackh = NULL;
     extent* trim_list;
@@ -489,6 +491,8 @@ static int do_run(int argc, wchar_t** argv) {
             verify_end = true;
         else if (!wcscmp(argv[i], L"--no-flush"))
             flush = false;
+        else if (!wcscmp(argv[i], L"--fresh"))
+            fresh = true;
         else {
             printf("unknown flag %ls\n", argv[i]);
             return 64;
@@ -511,6 +515,15 @@ static int do_run(int argc, wchar_t** argv) {
     trim_list = calloc(trims + 1, sizeof(extent));
     if (!gens || !busy || !plan || !trim_list)
         die("alloc");
+
+    if (fresh) {
+        if (verify_start) {
+            printf("--fresh and --verify-start contradict each other\n");
+            return 64;
+        }
+        for (uint64_t u = 0; u < nunits; u++)
+            gens[u] = TRIMMED;
+    }
 
     report("INFO %llu bytes, %lu-byte sectors, %d threads\n", (unsigned long long)dev_size, sector_size, nthreads);
 

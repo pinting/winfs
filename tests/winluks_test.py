@@ -65,6 +65,23 @@ def test(name, title, reboots=False, verifier=True):
 # Test context
 # ---------------------------------------------------------------------------
 
+LOG_RESIZE = "CHKDSK is adjusting the size of the log file."
+CHKDSK_NORMAL = [
+    r"^The type of the file system is NTFS\.$", r"^The specified object was not found\.$", r"^Volume label is ",
+    r"^WARNING!  /F parameter not specified\.$", r"^Running CHKDSK in read-only mode\.$",
+    r"^Stage \d: Examining (basic file system structure|file name linkage|security descriptors) \.\.\.$",
+    r"^\d+ (file records|large file records|bad file records|index entries|unindexed files|reparse records|data files) "
+    r"(processed|scanned|recovered to lost and found)\.$",
+    r"^(File|Index|Security descriptor) verification completed\.$",
+    r"^\d+ (unindexed files recovered to (lost and found|original directory))\.$",
+    re.escape(LOG_RESIZE), r"^Windows has checked the file system and found problems\.$",
+    r"^Please run chkdsk /scan to find the problems and queue them for repair\.$",
+    r"^\d+ KB (total disk space|in \d+ files|in \d+ indexes|in bad sectors|in use by the system|occupied by the log file|available on disk)\.$",
+    r"^\d+ bytes in each allocation unit\.$", r"^\d+ (total )?allocation units (on disk|available on disk)\.$",
+    r"^Total duration: ", r"^CHKDSK_RC=3$",
+]
+
+
 class Ctx:
     def __init__(self, vm, seed):
         self.vm = vm
@@ -150,6 +167,17 @@ class Ctx:
         code, out, err = self.vm.ps(f"chkdsk {letter}: 2>&1 | Out-String -Width 200; \"CHKDSK_RC=$LASTEXITCODE\"", timeout=1800)
         m = re.search(r"CHKDSK_RC=(\d+)", out)
         ok = m is not None and m.group(1) == "0" and "found no problems" in out
+        out = "\n".join(l.rstrip() for l in out.replace("\r", "\n").split("\n")
+                        if l.strip() and not l.lstrip().startswith(("Progress:", "Phase duration")))
+        if not ok and m is not None and m.group(1) == "3" and LOG_RESIZE in out:
+            # mkntfs (ntfs-3g) makes a smaller $LogFile than Windows wants; read-only chkdsk reports
+            # the resize it would do as a problem. Accept it only if every other line is a normal one.
+            odd = [l for l in out.split("\n") if not any(re.search(p, l.strip()) for p in CHKDSK_NORMAL)]
+            if not odd:
+                log(f"chkdsk {letter}: only the $LogFile size differs (an ntfs-3g-made volume); accepted")
+                ok = True
+            else:
+                out += "\n(unexpected lines: " + repr(odd[:10]) + ")"
         return ok, out
 
     def expect_chkdsk(self, letter):
@@ -753,19 +781,39 @@ def t9(ctx):
     expect(s1["flushes"] > s0["flushes"], f"FlushFileBuffers on a file didn't reach the disk: {s0} -> {s1}")
     log(f"file flush: flushes {s0['flushes']} -> {s1['flushes']}, pending atoms {s1['pending_atoms']}")
 
+    # write-through (FILE_FLAG_WRITE_THROUGH) must reach the disk as FUA writes or flushes, without FlushFileBuffers
+    code, out, err = vm.ps("$ErrorActionPreference = 'Stop'; "
+                           f"$f = New-Object IO.FileStream('{letter}:\\wt.bin', [IO.FileMode]::Create, [IO.FileAccess]::ReadWrite, "
+                           "[IO.FileShare]::None, 4096, [IO.FileOptions]::WriteThrough); $b = New-Object byte[] 262144; "
+                           "$f.Write($b, 0, $b.Length); $f.Close(); 'WT_OK'")
+    expect("WT_OK" in out, f"write-through write failed: {out} {err}")
+    s1b = cd.stats()
+    log(f"write-through: FUA writes {s1['fua_writes']} -> {s1b['fua_writes']}, flushes {s1['flushes']} -> {s1b['flushes']}, "
+        f"pending atoms {s1b['pending_atoms']}")
+    expect(s1b["fua_writes"] > s1["fua_writes"] or s1b["flushes"] > s1["flushes"],
+           f"a write-through write reached the disk neither as FUA nor with a flush: {s1} -> {s1b}")
+    s1 = s1b
+
     ctx.close(f"{letter}:")
     s2 = cd.stats()
     expect(s2["pending_atoms"] == 0, f"writes still unflushed on the disk after close: {s2}")
     expect(s2["flushes"] > s1["flushes"], f"close didn't flush the disk: {s1} -> {s2}")
 
-    # raw: one flush per blktest epoch
+    vm.detach("t9")
+
+    # raw, on a container that never held a file system (so nothing mounts and writes on dismount):
+    # one flush per blktest epoch, and no FUA for plain writes
+    c = ctx.container("t9raw", luks2(), 128 * MiB)
+    ctx.protect("t9raw", c.path)
+    cd = ctx.cache_disk("t9raw", c.path)
+    n = ctx.attach("t9raw", c.path, nbd=cd)
     vol, _, _ = ctx.open(f"disk{n}", PW, "--no-letter")
     s3 = cd.stats()
-    out = ctx.blk(vol, ctx.seed, 5, 100, 4, 64, flags="")
+    out = ctx.blk(vol, ctx.seed, 5, 100, 4, 64, flags="--fresh")
     expect("BLKTEST_OK" in out, f"blktest failed:\n{out[-2000:]}")
     s4 = cd.stats()
     expect(s4["flushes"] - s3["flushes"] >= 5, f"5 volume flushes didn't reach the disk: {s3['flushes']} -> {s4['flushes']}")
-    expect(s4["fua_writes"] == 0, f"writes went to the disk as FUA (the cache isn't really on): {s4}")
+    expect(s4["fua_writes"] == s3["fua_writes"], f"plain writes went to the disk as FUA (the cache isn't really on): {s3} -> {s4}")
     ctx.close(str(vol))
     expect(cd.stats()["pending_atoms"] == 0, "unflushed writes after close")
 
