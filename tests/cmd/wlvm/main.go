@@ -10,6 +10,8 @@
 //	wlvm screen [--out F] [--no-ocr]   screendump (and OCR with tesseract)
 //	wlvm powerdown | quit | qmp COMMAND [JSON]
 //	wlvm audit                     /dev/kvm runs guest code; tools and firmware installed
+//	wlvm attach ID IMAGE | detach ID   hot-plug test disks by hand
+//	wlvm push DIR FILE...          copy files into the guest
 package main
 
 import (
@@ -30,6 +32,7 @@ import (
 
 	"winvol.test/internal/kvmaudit"
 	"winvol.test/internal/qmp"
+	"winvol.test/internal/vm"
 	"winvol.test/internal/winrm"
 )
 
@@ -45,6 +48,10 @@ const usage = `usage: wlvm [--sock QMP_SOCKET] COMMAND [ARGS]
   powerdown | quit             ACPI power button | stop QEMU at once
   qmp COMMAND [JSON]           any QMP command (e.g. system_reset, cont, query-block)
   audit                        check /dev/kvm and the host's tools and firmware
+  attach [--nvme] [--removable] [--sector N] [--ro] ID IMAGE
+                               hot-plug IMAGE as test disk ID (USB storage, or NVMe)
+  detach ID                    unplug test disk ID (a surprise removal for the guest)
+  push DIR FILE...             copy host files into a guest directory (hashes checked)
 `
 
 var (
@@ -121,6 +128,31 @@ func run(sock, cmd string, args []string) (int, error) {
 		return 0, typeText(sock, args[0])
 	case "screen":
 		return 0, screen(sock, args)
+	case "attach":
+		fs := flag.NewFlagSet("attach", flag.ContinueOnError)
+		nvme := fs.Bool("nvme", false, "an NVMe disk instead of USB storage")
+		removable := fs.Bool("removable", false, "USB: the removable-media bit")
+		sector := fs.Int("sector", 512, "logical sector size")
+		ro := fs.Bool("ro", false, "write-protected")
+		if err := fs.Parse(args); err != nil || fs.NArg() != 2 {
+			return 2, errors.New("attach needs an id and an image")
+		}
+		img, err := filepath.Abs(fs.Arg(1))
+		if err != nil {
+			return 1, err
+		}
+		m := vm.New(filepath.Dir(sock), os.TempDir())
+		return 0, m.Attach(fs.Arg(0), img, vm.DiskOpts{NVMe: *nvme, Removable: *removable, Sector: *sector, ReadOnly: *ro})
+	case "detach":
+		if len(args) != 1 {
+			return 2, errors.New("detach needs an id")
+		}
+		return 0, vm.New(filepath.Dir(sock), os.TempDir()).Detach(args[0])
+	case "push":
+		if len(args) < 2 {
+			return 2, errors.New("push needs a guest directory and files")
+		}
+		return 0, vm.New(filepath.Dir(sock), os.TempDir()).Guest.Push(args[0], args[1:]...)
 	case "qmp":
 		if len(args) < 1 || len(args) > 2 {
 			return 2, errors.New("qmp needs a command and optionally its arguments as JSON")
