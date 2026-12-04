@@ -10,7 +10,7 @@
  *       same threads read back and check extents the epoch doesn't touch. Then up to <trims>
  *       random extents are TRIMmed (their content becomes undefined), the volume is flushed and
  *       "E <e>" is appended to acklog (write-through + flush, on another volume).
- *       The schedule depends only on seed and the device geometry: winluks_testlib.blk_replay()
+ *       The schedule depends only on seed and the device geometry: Schedule.Replay() in tests/internal/pattern
  *       recomputes it, so after a power cut the host knows what every unit may contain.
  *       Flags: --verify-start  check the whole device against generation 0 first
  *              --verify-end    check the whole device at the end

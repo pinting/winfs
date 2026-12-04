@@ -58,12 +58,15 @@ foreach ($f in Get-ChildItem $root -Recurse -Filter *.t | Sort-Object FullName) 
 `
 
 // WinFsp's fsx port: mixed cached and uncached I/O on big files with big operations; close
-// and reopen at random; an extended attribute as the "file"; a named stream
-var fsxRuns = []struct{ name, args string }{
-	{"cached+uncached", "-N 20000 -S 11 -C -F 4194304 -o 1048576"},
-	{"reopen", "-N 10000 -S 12 -c 40"},
-	{"ea", "-e -N 500 -S 13"},
-	{"stream", "-f fsxstream -N 10000 -S 14"},
+// and reopen at random; an extended attribute as the "file"; a named stream. exfat, if set,
+// replaces args on exFAT: there the first run's uncached writes past the valid data length go
+// at a few hundred KB/s on a plain USB disk (over 70 minutes for a tenth of it), so it does
+// fewer operations, on both stacks alike
+var fsxRuns = []struct{ name, args, exfat string }{
+	{"cached+uncached", "-N 20000 -S 11 -C -F 4194304 -o 1048576", "-N 2000 -S 11 -C -F 4194304 -o 1048576"},
+	{"reopen", "-N 10000 -S 12 -c 40", ""},
+	{"ea", "-e -N 500 -S 13", ""},
+	{"stream", "-f fsxstream -N 10000 -S 14", ""},
 }
 
 var (
@@ -99,6 +102,9 @@ func winfspFsx(c *harness.Ctx, v *harness.Volume) Outcomes {
 	var b strings.Builder
 	b.WriteString("$ErrorActionPreference = 'Continue'\n$work = '" + v.Path("fsx") + "'\nNew-Item -ItemType Directory -Force $work | Out-Null\nSet-Location $work\n")
 	for _, r := range fsxRuns {
+		if r.exfat != "" && c.FS.Name() == "exfat" {
+			r.args = r.exfat
+		}
 		fmt.Fprintf(&b, "Remove-Item -Force \"$work\\f_%[1]s*\" -ErrorAction SilentlyContinue\n"+
 			"$o = & '%[3]s\\fsx\\fsx.exe' -q %[2]s f_%[1]s 2>&1 | Select-Object -Last 15\n"+
 			"\"FSXRESULT %[1]s $LASTEXITCODE\"; if ($LASTEXITCODE) { $o | ForEach-Object { \"FSXOUT %[1]s $_\" } }\n", r.name, r.args, fstGuest)

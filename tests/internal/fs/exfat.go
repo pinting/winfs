@@ -54,7 +54,9 @@ func (ExFAT) Read(img, work string) (image.Tree, error) {
 	defer r.f.Close()
 	t := image.Tree{}
 	err = r.walk(0, 0, false, "", func(path string, first uint32, vlen, dlen uint64, nofat bool) error {
-		if strings.HasPrefix(path, "System Volume Information") {
+		// folders Windows manages itself (the shell makes a Recycle Bin on drives it mounts),
+		// as the NTFS reader skips them
+		if strings.HasPrefix(path, "System Volume Information") || strings.HasPrefix(path, "$RECYCLE.BIN") {
 			return nil
 		}
 		data, err := r.chain(first, dlen, nofat)

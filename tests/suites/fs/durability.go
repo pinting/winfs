@@ -17,7 +17,7 @@ import (
 func init() {
 	harness.Register(harness.Test{ID: "F4", Name: "flush", Layer: harness.LayerFS, Run: flushFS, Plain: true,
 		Title: "flush propagation through the file system: FlushFileBuffers on a file reaches the disk (a disk with a volatile " +
-			"write cache), write-through writes reach it as FUA or with a flush, nothing is left unflushed after the dismount"})
+			"write cache), write-through writes reach it as FUA or with a flush; on WinLUKS nothing is left unflushed after the close"})
 	harness.Register(harness.Test{ID: "F5", Name: "power-cut", Layer: harness.LayerFS, Run: powerCutFS, Plain: true, Reboots: true,
 		Needs: journaled, NeedsWhat: "metadata journal",
 		Title: "power cut with a volatile disk cache under a journal of acknowledged file operations: every acknowledged " +
@@ -47,7 +47,13 @@ func flushFS(c *harness.Ctx) {
 
 	v.Unmount()
 	s3 := cd.Stats()
-	c.Expect(s3.PendingAtoms == 0, "writes still unflushed on the disk after the dismount: %+v", s3)
+	if v.Encrypted() {
+		// closing flushes the disk below: WinLUKS' promise
+		c.Expect(s3.PendingAtoms == 0, "writes still unflushed on the disk after the dismount: %+v", s3)
+	} else {
+		// a plain disk taken offline: whatever Windows leaves in the disk's cache is Windows' doing
+		c.Logf("plain disk taken offline: %d write(s) left in the disk's volatile cache", s3.PendingAtoms)
+	}
 	c.Expect(s3.Flushes > s2.Flushes, "the dismount didn't flush the disk: %+v -> %+v", s2, s3)
 	v.Unplug()
 	v.HostCheck()

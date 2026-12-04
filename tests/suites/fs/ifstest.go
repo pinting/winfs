@@ -33,18 +33,42 @@ const ifsRunPS = `
 $ErrorActionPreference = 'Continue'
 Set-Location '{{dir}}'
 Remove-Item -Force '{{dir}}\{{tag}}.*' -ErrorAction SilentlyContinue
-$a = @('{{letter}}:') + ('{{args}}' -split ' ') + @('/n', '{{dir}}\{{tag}}.log')
+$a = @('{{letter}}:') + ('{{args}}' -split ' ') + @('/n', '{{dir}}\{{tag}}.log') + ('{{excl}}' -split ' ' | Where-Object { $_ })
 $p = Start-Process -FilePath '{{dir}}\ifstest.exe' -ArgumentList $a -WorkingDirectory '{{dir}}' -PassThru -WindowStyle Hidden ` + "`" + `
      -RedirectStandardOutput '{{dir}}\{{tag}}.out' -RedirectStandardError '{{dir}}\{{tag}}.err'
 $null = $p.Handle
-if (-not $p.WaitForExit({{ms}})) { Stop-Process -Id $p.Id -Force; "IFSTEST TIMEOUT" } else { "IFSTEST EXIT $($p.ExitCode)" }
+# a watchdog: a test that makes no progress (no log output) for {{stallmin}} minutes is hung
+$deadline = (Get-Date).AddMilliseconds({{ms}}); $len = -1; $since = Get-Date
+while (-not $p.WaitForExit(30000)) {
+    $n = (Get-Item '{{dir}}\{{tag}}.log' -ErrorAction SilentlyContinue).Length
+    if ($n -ne $len) { $len = $n; $since = Get-Date }
+    if (((Get-Date) - $since).TotalMinutes -ge {{stallmin}}) { Stop-Process -Id $p.Id -Force; $p.WaitForExit(60000) | Out-Null; "IFSTEST STALLED"; exit }
+    if ((Get-Date) -gt $deadline) { Stop-Process -Id $p.Id -Force; "IFSTEST TIMEOUT"; exit }
+}
+"IFSTEST EXIT $($p.ExitCode)"
 `
+
+// ifsStall is how long a test may go without log output before it counts as hung; IfsTest
+// then runs again without it, at most ifsRestarts times.
+const (
+	ifsStall    = 15 * time.Minute
+	ifsRestarts = 3
+)
 
 var (
 	ifsTestRE   = regexp.MustCompile(`\+TEST\+(\w+)\s*:`)
 	ifsStatusRE = regexp.MustCompile(`Status-Test: (\w+):(\w+)`)
 	ifsFieldRE  = regexp.MustCompile(`^(\w[\w ]*?)\s*:(.*)$`)
 )
+
+// ifsLastStarted is the Group:Test that a log's last start-of-test line names.
+func ifsLastStarted(text string) string {
+	m := ifsStatusRE.FindAllStringSubmatch(text, -1)
+	if len(m) == 0 {
+		return ""
+	}
+	return m[len(m)-1][1] + ":" + m[len(m)-1][2]
+}
 
 // ifsParse reads IfsTest's ntlog log: the worst state of each Group:Test.
 func ifsParse(text string) Outcomes {
@@ -134,19 +158,42 @@ func ifstest(c *harness.Ctx) {
 	run := func(v *harness.Volume) Outcomes {
 		tag := strings.ToLower(c.Test.ID) + "_" + string(v.Stack)
 		t0 := time.Now()
-		script := strings.NewReplacer("{{dir}}", ifsGuest, "{{tag}}", tag, "{{letter}}", v.Letter,
-			"{{args}}", fmt.Sprintf(ifsArgs, drv), "{{ms}}", fmt.Sprint(3*3600*1000)).Replace(ifsRunPS)
-		r := c.PS(script, 3*time.Hour+10*time.Minute)
-		c.Expect(strings.Contains(r.Stdout, "IFSTEST EXIT"), "ifstest on %s: didn't finish: %s %s", v.Letter, r.Stdout, head(r.Stderr, 500))
-		text := c.Text(ifsGuest + `\` + tag + ".log")
-		_ = os.WriteFile(c.Path(tag+"_ifstest.log"), []byte(text), 0o644)
-		res := ifsParse(text)
+		res := Outcomes{}
+		var hung []string // Group:Test
+		for attempt := 0; ; attempt++ {
+			excl := ""
+			for _, k := range hung {
+				excl += " -t " + k[strings.Index(k, ":")+1:]
+			}
+			script := strings.NewReplacer("{{dir}}", ifsGuest, "{{tag}}", tag, "{{letter}}", v.Letter,
+				"{{args}}", fmt.Sprintf(ifsArgs, drv), "{{excl}}", strings.TrimSpace(excl),
+				"{{stallmin}}", fmt.Sprint(int(ifsStall.Minutes())), "{{ms}}", fmt.Sprint(3*3600*1000)).Replace(ifsRunPS)
+			r := c.PS(script, 3*time.Hour+10*time.Minute)
+			text := c.Text(ifsGuest + `\` + tag + ".log")
+			_ = os.WriteFile(c.Path(fmt.Sprintf("%s_ifstest%d.log", tag, attempt)), []byte(text), 0o644)
+			res = ifsParse(text)
+			if strings.Contains(r.Stdout, "IFSTEST STALLED") && attempt < ifsRestarts {
+				last := ifsLastStarted(text)
+				if last == "" {
+					c.Expect(false, "ifstest on %s stalled before its first test", v.Letter)
+					break
+				}
+				c.Logf("ifstest on %s: %s made no progress for %s: hung; running IfsTest again without it", v.Letter, last, ifsStall)
+				hung = append(hung, last)
+				continue
+			}
+			c.Expect(strings.Contains(r.Stdout, "IFSTEST EXIT"), "ifstest on %s: didn't finish: %s %s", v.Letter, r.Stdout, head(r.Stderr, 500))
+			break
+		}
+		for _, k := range hung {
+			res[k] = Outcome{State: "HUNG", Detail: fmt.Sprintf("no progress for %s", ifsStall)}
+		}
 		counts := map[string]int{}
 		for _, o := range res {
 			counts[o.State]++
 		}
-		c.Logf("ifstest on %s (%s:): %d tests in %.0f s: PASS %d, WARN %d, BLOCK %d, FAIL %d", v.Stack, v.Letter, len(res),
-			time.Since(t0).Seconds(), counts["PASS"], counts["WARN"], counts["BLOCK"], counts["FAIL"])
+		c.Logf("ifstest on %s (%s:): %d tests in %.0f s: PASS %d, WARN %d, BLOCK %d, FAIL %d, HUNG %d", v.Stack, v.Letter, len(res),
+			time.Since(t0).Seconds(), counts["PASS"], counts["WARN"], counts["BLOCK"], counts["FAIL"], counts["HUNG"])
 		return res
 	}
 	regress := differential(c, "ifstest", 2*GiB, minPass(c, 150), run)

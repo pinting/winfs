@@ -5,4 +5,3 @@
 !/vm/unattend_src/
 # build outputs and test work directories
 /build/
-__pycache__/

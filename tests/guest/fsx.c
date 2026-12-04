@@ -13,7 +13,7 @@
  *       A deterministic sequence of durable operations (create+flush, in-place overwrite+flush,
  *       truncate+flush, delete+directory flush, atomic replace by rename): after each one has
  *       been made durable, "<op> <k>" is appended to acklog (write-through + flush, on another
- *       volume). After a power cut, winluks_testlib.journal_check() replays the acked operations
+ *       volume). After a power cut, JournalCheck() in tests/internal/pattern replays the acked operations
  *       and checks the volume holds exactly what was acknowledged.
  *
  *   fsx fill <dir> <seed>
@@ -35,7 +35,7 @@
  *       Prints "HANDLES <n>" and the paths. Needs SeDebugPrivilege (administrators).
  *
  * Exit code 0 means success; anything else is a failure, explained on stdout.
- * The content generator must stay in sync with winluks_testlib.gen_bytes().
+ * The content generator must stay in sync with Bytes() in tests/internal/pattern.
  */
 
 #define WIN32_LEAN_AND_MEAN
@@ -434,7 +434,7 @@ static int do_fsx(const wchar_t* path, uint64_t seed, unsigned long ops, uint64_
 
 /* ---- journal ---- */
 
-/* The schedule must match winluks_testlib.journal_schedule(). */
+/* The schedule must match journalSchedule() in tests/internal/pattern. */
 #define J_NEWFILE_STREAM(k) (1000000ULL + (k))
 #define J_SIZE_STREAM(k) (2000000ULL + (k))
 #define J_OVER_STREAM(k) (3000000ULL + (k))

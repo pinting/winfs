@@ -116,3 +116,21 @@ driver log shows no self-test failure or leak, and no crash dump appeared.
 | `internal/image` | sparse images, regions, GPT/MBR disks, file trees |
 | `internal/guesttools` | command lines and output of the guest tools |
 | `suites/luks`, `suites/fs` | the tests |
+## 6. The earlier Python suite
+
+The suite was first written in Python (T1–T24, NTFS only, the layers mixed within
+tests; removed, it is in the git history). The Go suite replaces it, test for test:
+
+| Python | Go |
+|---|---|
+| T1, T2, T3, T13 (raw part), T15, T20 (raw part), T21 | L1, L2, L3, L8, L10, L11, L12 |
+| T7 (raw volumes) | L4 |
+| T9 | L5 (raw), F4 (file system) |
+| T10 | L6 (raw), F5 (file system) |
+| T11 | L7 (raw), F6 (file system) |
+| T13 (ACL part) | F8 |
+| T14 | L9 (raw), F9 (file system) |
+| T5, T6, T8, T12, T17, T18, T19 | F1, F2, F3, F7, F10, F11, F12 |
+| T20 (NTFS part) | F13 |
+| T22, T23, T24 | F14, F15, F16 |
+| low-resources pass | F17 |
