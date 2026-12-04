@@ -19,7 +19,7 @@ func TestHostRoundTrip(t *testing.T) {
 		f, _ := Lookup(name)
 		for _, sector := range []int{512, 4096} {
 			t.Run(name+"/"+map[int]string{512: "512", 4096: "4096"}[sector], func(t *testing.T) {
-				for _, tool := range []string{"mkntfs", "mkfs.exfat", "ntfsfix", "fsck.exfat", "7z"} {
+				for _, tool := range []string{"mkntfs", "mkfs.exfat", "ntfsfix", "fsck.exfat", "7z", "mkfs.ext4", "e2fsck", "debugfs"} {
 					if _, err := exec.LookPath(tool); err != nil {
 						t.Skip("missing " + tool)
 					}
@@ -29,6 +29,9 @@ func TestHostRoundTrip(t *testing.T) {
 				var files image.Files
 				if f.Caps().HostFiles {
 					files = image.Files{"a.bin": pattern.Bytes(1, 2, 70000), "empty": nil}
+					if name == "ext4" {
+						files["dir/sub/b.bin"] = pattern.Bytes(3, 4, 5000)
+					}
 				}
 				const size = 64 << 20
 				if err := f.Mkfs(img, size, "WLTEST", sector, files); err != nil {

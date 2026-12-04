@@ -6,8 +6,8 @@
 // images and to check what Windows wrote), and a guest side: what Windows' format and
 // chkdsk call it and how a healthy chkdsk reads.
 //
-// Adding a file system (ext4, once WinLUKS grows a driver for it) means implementing
-// FileSystem and registering it; the file system tests then run on it unchanged.
+// Adding a file system means implementing FileSystem and registering it; the file system
+// tests then run on it unchanged (file systems Windows can't format are made on the host).
 package fs
 
 import (
@@ -32,12 +32,16 @@ type Caps struct {
 	PagingFiles bool
 	// Trim: Windows' driver sends TRIM for freed clusters on its own
 	Trim bool
+	// HostOnly: Windows can't format it or chkdsk it; volumes are made and checked on the host
+	HostOnly bool
+	// PartType: the MBR partition type plain disks use (0: 0x07, NTFS/exFAT)
+	PartType byte
 }
 
 // FileSystem is a file system under test.
 type FileSystem interface {
-	Name() string    // lower-case id: ntfs, exfat
-	Windows() string // what format /FS: and the CLI call it: NTFS, exFAT
+	Name() string    // lower-case id: ntfs, exfat, ext4
+	Windows() string // what format /FS:, the CLI and Get-Volume call it: NTFS, exFAT, ext4
 	Caps() Caps
 
 	// Mkfs makes an image of size bytes on the host, with files in its root (if Caps.HostFiles).

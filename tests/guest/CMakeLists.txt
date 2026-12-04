@@ -5,6 +5,7 @@
 #   blktest.exe  raw block patterns against a model, edges, TRIM, benchmarks, an ack log
 #   fsx.exe      file exerciser, durability journal, fill, memory hog, handle counts, paging file
 #   ejector.exe  asks for a disk's safe removal, as the tray icon does
+#   e4diag.exe   WinExt4's counters and debug log (its control device)
 # Built by make build into build/guest.
 
 cmake_minimum_required(VERSION 3.16)
@@ -17,7 +18,7 @@ endif()
 
 set(CMAKE_C_STANDARD 11)
 
-foreach(tool blktest fsx ejector)
+foreach(tool blktest fsx ejector e4diag)
     add_executable(${tool} ${tool}.c)
     target_compile_definitions(${tool} PRIVATE _WIN32_WINNT=0x0A00)
     target_compile_options(${tool} PRIVATE -Wall -Wextra -Wno-unused-parameter -O2 -municode)

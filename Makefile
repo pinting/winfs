@@ -4,7 +4,7 @@
 # make setup    install Windows from $(ISO) into vm/, unattended (FORCE=1 reinstalls)
 # make start    start the VM (QEMU and swtpm in the background)
 # make stop     shut it down
-# make build    the driver (luks/), the guest tools and the test runner
+# make build    the drivers (luks/, ext4/), the guest tools and the test runner
 # make check    host tests (FUZZ_SECONDS per fuzz target)
 # make test     integration tests in the VM (TEST_FLAGS)
 # make clean    remove the build outputs
@@ -80,6 +80,7 @@ endef
 
 build: $(GO_TOOLS)
 	make -C luks
+	make -C ext4
 	cmake -G Ninja -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc -DCMAKE_BUILD_TYPE=Release \
 		-S tests/guest -B build/guest >/dev/null
 	cmake --build build/guest
@@ -135,3 +136,4 @@ stop: | $(WLVM)
 clean:
 	rm -rf build
 	make -C luks clean
+	make -C ext4 clean
