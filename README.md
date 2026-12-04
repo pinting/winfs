@@ -20,7 +20,7 @@ checks the result on the host with independent tools.
 
 It tests [WinLUKS](https://github.com/pinting/winluks), the submodule in `luks/`: the LUKS
 layer on its own, and NTFS and exFAT on WinLUKS or on a plain disk. The btrfs and ext4
-drivers (`btrfs/`, `ext4/`) are next. [PLAN.md](PLAN.md) describes the environment and
+drivers (`btrfs/`, `ext4/`) are next. [GOAL.md](GOAL.md) describes the environment and
 every test.
 
 ## Setup

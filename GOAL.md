@@ -6,7 +6,7 @@ Prove that a Windows storage driver is safe for daily use: data round-trips exac
 flushes reach the disk, power cuts lose nothing that was acknowledged, removal, shutdown,
 hibernation, low memory and Driver Verifier are handled, and nothing leaks. The driver
 under test is [WinLUKS](https://github.com/pinting/winluks) (`luks/`, a submodule; its design is in
-`luks/PLAN.md`).
+`luks/GOAL.md`).
 
 Everything runs from a Linux host: a Windows 11 VM under KVM, disks made on the host and
 hot-plugged into it, and results checked on the host with tools independent of the code
