@@ -8,6 +8,15 @@
 //   e4walk [-s SECTOR] [-v] IMAGE lookup PATH  inode number and type, or ENOENT
 //   e4walk [-s SECTOR] [-v] IMAGE cat PATH     the file's contents
 //   e4walk [-s SECTOR] [-v] IMAGE statfs       volume information
+//   e4walk -w [-s SECTOR] [-v] IMAGE run SCRIPT|-   changes from a script (read-write mount)
+//
+// Script lines: mkdir P MODE, create P MODE, write P OFF LEN SEED, trunc P SIZE,
+// falloc P OFF LEN MODE, symlink P TARGET, mknod P c|b|p|s MAJOR MINOR, link OLD NEW,
+// unlink P, rename OLD NEW [noreplace], setxattr P NAME LEN SEED, rmxattr P NAME,
+// chmod P MODE, chown P UID GID, utime P SEC NSEC, hold P, release P, commit, crash,
+// label TEXT; "expect ERR" before a line makes it pass only if it fails with ERR (E4_ERR_*
+// without the prefix); "try " in front of a line prints "try LINE RESULT" and goes on. Written data at file offset o is byte (o & 3) of
+// ((o >> 2) * 2654435761 ^ SEED * 40503) (little-endian).
 //
 // Manifest lines (tab-separated): path, type (f d l c b p s ?), permissions (octal),
 // uid, gid, inode, size, crc32c of the contents (symlinks: ->target; devices: major,minor),
@@ -424,11 +433,344 @@ static int resolve(const char *path, struct e4_inode **out) {
     return 0;
 }
 
+/* ------------------------------------------------------------------------
+ * Scripts (read-write)
+ * ------------------------------------------------------------------------ */
+
+static uint8_t pat(uint32_t seed, uint64_t o) {
+    uint32_t v = (uint32_t)(o >> 2) * 2654435761u ^ seed * 40503u;
+    return (uint8_t)(v >> (8 * (o & 3)));
+}
+
+static const struct {
+    const char *name;
+    int err;
+} errnames[] = {
+    {"IO", E4_ERR_IO}, {"CORRUPT", E4_ERR_CORRUPT}, {"NOENT", E4_ERR_NOENT}, {"NOTDIR", E4_ERR_NOTDIR},
+    {"ISDIR", E4_ERR_ISDIR}, {"EXIST", E4_ERR_EXIST}, {"NOSPC", E4_ERR_NOSPC}, {"ROFS", E4_ERR_ROFS},
+    {"NOTEMPTY", E4_ERR_NOTEMPTY}, {"INVAL", E4_ERR_INVAL}, {"NAMETOOLONG", E4_ERR_NAMETOOLONG},
+    {"FBIG", E4_ERR_FBIG}, {"PERM", E4_ERR_PERM}, {"UNSUPP", E4_ERR_UNSUPP}, {"RANGE", E4_ERR_RANGE},
+    {"NODATA", E4_ERR_NODATA}, {"MLINK", E4_ERR_MLINK}, {"ACCESS", E4_ERR_ACCESS}, {"BUSY", E4_ERR_BUSY},
+};
+
+static const char *errname(int err) {
+    for (size_t i = 0; i < sizeof(errnames) / sizeof(errnames[0]); i++)
+        if (errnames[i].err == err)
+            return errnames[i].name;
+    return err ? "?" : "OK";
+}
+
+/* the parent directory of path and the last component */
+static int split(const char *path, struct e4_inode **dir, const char **name) {
+    static char buf[4096];
+    snprintf(buf, sizeof(buf), "%s", path);
+    char *slash = strrchr(buf, '/');
+    if (!slash) {
+        *name = path;
+        return e4_iget(fs, E4_ROOT_INO, dir);
+    }
+    *slash = 0;
+    *name = path + (slash - buf) + 1;
+    return buf[0] ? resolve(buf, dir) : e4_iget(fs, E4_ROOT_INO, dir);
+}
+
+static int xindex(const char *full, const char **name) {
+    static const struct {
+        const char *p;
+        int i;
+    } px[] = {{"user.", E4_XATTR_INDEX_USER}, {"trusted.", E4_XATTR_INDEX_TRUSTED},
+              {"security.", E4_XATTR_INDEX_SECURITY}, {"system.", E4_XATTR_INDEX_SYSTEM}};
+    for (size_t i = 0; i < 4; i++)
+        if (!strncmp(full, px[i].p, strlen(px[i].p))) {
+            *name = full + strlen(px[i].p);
+            return px[i].i;
+        }
+    *name = full;
+    return E4_XATTR_INDEX_USER;
+}
+
+struct held {
+    char path[4096];
+    struct e4_inode *in;
+};
+static struct held held[64];
+
+static int op_create(const char *path, uint16_t mode, const char *target, uint32_t maj, uint32_t min) {
+    struct e4_inode *dir, *in;
+    const char *name;
+    int err = split(path, &dir, &name);
+    if (err)
+        return err;
+    struct e4_create_args a = {mode, 1000, 1000, maj, min, target, target ? (unsigned)strlen(target) : 0};
+    e4_ilock_excl(dir);
+    err = e4_create(dir, name, strlen(name), &a, &in);
+    e4_iunlock(dir);
+    e4_iput(dir);
+    if (!err)
+        e4_iput(in);
+    return err;
+}
+
+static int op_write(const char *path, uint64_t off, uint64_t len, uint32_t seed) {
+    struct e4_inode *in;
+    int err = resolve(path, &in);
+    if (err)
+        return err;
+    size_t chunk = 1 << 20;
+    uint8_t *buf = malloc(chunk + 1);
+    e4_ilock_excl(in);
+    while (len && !err) {
+        size_t n = len < chunk ? (size_t)len : chunk, done;
+        /* odd buffer alignment on purpose: the core must cope */
+        uint8_t *p = buf + ((off & 1) ? 1 : 0);
+        for (size_t i = 0; i < n; i++)
+            p[i] = pat(seed, off + i);
+        err = e4_write(in, off, p, n, &done);
+        if (!err && done != n)
+            err = E4_ERR_IO;
+        off += n;
+        len -= n;
+    }
+    e4_iunlock(in);
+    free(buf);
+    e4_iput(in);
+    return err;
+}
+
+static int run_line(char *line) {
+    char *v[8] = {0};
+    int n = 0;
+    for (char *t = strtok(line, " \t\r\n"); t && n < 8; t = strtok(NULL, " \t\r\n"))
+        v[n++] = t;
+    if (!n || v[0][0] == '#')
+        return 0;
+    const char *op = v[0];
+    struct e4_inode *in = NULL, *dir = NULL, *dir2 = NULL, *victim = NULL;
+    const char *name, *name2;
+    int err = 0;
+#define NEED(k)                                                                                                        \
+    do {                                                                                                               \
+        if (n < (k) + 1) {                                                                                             \
+            fprintf(stderr, "e4walk: %s needs %d arguments\n", op, k);                                                 \
+            return E4_ERR_INVAL;                                                                                       \
+        }                                                                                                              \
+    } while (0)
+    if (!strcmp(op, "mkdir")) {
+        NEED(2);
+        err = op_create(v[1], E4_S_IFDIR | (uint16_t)strtoul(v[2], NULL, 8), NULL, 0, 0);
+    } else if (!strcmp(op, "create")) {
+        NEED(2);
+        err = op_create(v[1], E4_S_IFREG | (uint16_t)strtoul(v[2], NULL, 8), NULL, 0, 0);
+    } else if (!strcmp(op, "symlink")) {
+        NEED(2);
+        err = op_create(v[1], E4_S_IFLNK | 0777, v[2], 0, 0);
+    } else if (!strcmp(op, "mknod")) {
+        NEED(4);
+        uint16_t t = v[2][0] == 'c' ? E4_S_IFCHR : v[2][0] == 'b' ? E4_S_IFBLK : v[2][0] == 'p' ? E4_S_IFIFO : E4_S_IFSOCK;
+        err = op_create(v[1], t | 0644, NULL, (uint32_t)atoi(v[3]), (uint32_t)atoi(v[4]));
+    } else if (!strcmp(op, "write")) {
+        NEED(4);
+        err = op_write(v[1], strtoull(v[2], NULL, 0), strtoull(v[3], NULL, 0), (uint32_t)strtoul(v[4], NULL, 0));
+    } else if (!strcmp(op, "trunc") || !strcmp(op, "falloc")) {
+        NEED(!strcmp(op, "trunc") ? 2 : 4);
+        err = resolve(v[1], &in);
+        if (!err) {
+            e4_ilock_excl(in);
+            if (!strcmp(op, "trunc"))
+                err = e4_truncate(in, strtoull(v[2], NULL, 0));
+            else
+                err = e4_fallocate(in, strtoull(v[2], NULL, 0), strtoull(v[3], NULL, 0), (unsigned)atoi(v[4]));
+            e4_iunlock(in);
+        }
+    } else if (!strcmp(op, "link")) {
+        NEED(2);
+        err = resolve(v[1], &in);
+        if (!err)
+            err = split(v[2], &dir, &name);
+        if (!err) {
+            e4_ilock_excl(dir);
+            e4_ilock_excl(in);
+            err = e4_link(dir, name, strlen(name), in);
+            e4_iunlock(in);
+            e4_iunlock(dir);
+        }
+    } else if (!strcmp(op, "unlink")) {
+        NEED(1);
+        err = split(v[1], &dir, &name);
+        if (!err)
+            err = resolve(v[1], &in);
+        if (!err) {
+            e4_ilock_excl(dir);
+            e4_ilock_excl(in);
+            err = e4_unlink(dir, name, strlen(name), in);
+            e4_iunlock(in);
+            e4_iunlock(dir);
+        }
+    } else if (!strcmp(op, "rename")) {
+        NEED(2);
+        err = split(v[1], &dir, &name);
+        if (!err)
+            err = split(v[2], &dir2, &name2);
+        if (!err)
+            err = resolve(v[1], &in);
+        if (!err) {
+            int e = resolve(v[2], &victim);
+            if (e && e != E4_ERR_NOENT)
+                err = e;
+        }
+        if (!err) {
+            e4_ilock_excl(dir);
+            if (dir2 != dir)
+                e4_ilock_excl(dir2);
+            e4_ilock_excl(in);
+            if (victim && victim != in)
+                e4_ilock_excl(victim);
+            err = e4_rename(dir, name, strlen(name), in, dir2, name2, strlen(name2), victim,
+                            n > 3 && !strcmp(v[3], "noreplace") ? E4_RENAME_NOREPLACE : 0);
+            if (victim && victim != in)
+                e4_iunlock(victim);
+            e4_iunlock(in);
+            if (dir2 != dir)
+                e4_iunlock(dir2);
+            e4_iunlock(dir);
+        }
+    } else if (!strcmp(op, "setxattr") || !strcmp(op, "rmxattr")) {
+        NEED(!strcmp(op, "setxattr") ? 4 : 2);
+        err = resolve(v[1], &in);
+        if (!err) {
+            const char *xn;
+            int idx = xindex(v[2], &xn);
+            e4_ilock_excl(in);
+            if (!strcmp(op, "setxattr")) {
+                size_t len = strtoul(v[3], NULL, 0);
+                uint8_t *val = malloc(len + 1);
+                for (size_t i = 0; i < len; i++)
+                    val[i] = pat((uint32_t)strtoul(v[4], NULL, 0), i);
+                err = e4_xattr_set(in, idx, xn, strlen(xn), val, len, 0);
+                free(val);
+            } else
+                err = e4_xattr_set(in, idx, xn, strlen(xn), NULL, 0, 0);
+            e4_iunlock(in);
+        }
+    } else if (!strcmp(op, "chmod") || !strcmp(op, "chown") || !strcmp(op, "utime")) {
+        NEED(!strcmp(op, "chmod") ? 2 : 3);
+        err = resolve(v[1], &in);
+        if (!err) {
+            struct e4_setattr sa = {0};
+            if (!strcmp(op, "chmod")) {
+                sa.mask = E4_SET_MODE;
+                sa.mode = (uint16_t)strtoul(v[2], NULL, 8);
+            } else if (!strcmp(op, "chown")) {
+                sa.mask = E4_SET_UID | E4_SET_GID;
+                sa.uid = (uint32_t)strtoul(v[2], NULL, 0);
+                sa.gid = (uint32_t)strtoul(v[3], NULL, 0);
+            } else {
+                sa.mask = E4_SET_MTIME;
+                sa.mtime.sec = strtoll(v[2], NULL, 0);
+                sa.mtime.nsec = (uint32_t)strtoul(v[3], NULL, 0);
+            }
+            e4_ilock_excl(in);
+            err = e4_setattr(in, &sa);
+            e4_iunlock(in);
+        }
+    } else if (!strcmp(op, "hold")) {
+        NEED(1);
+        err = resolve(v[1], &in);
+        for (int i = 0; !err && i < 64; i++)
+            if (!held[i].in) {
+                snprintf(held[i].path, sizeof(held[i].path), "%s", v[1]);
+                held[i].in = in;
+                in = NULL;
+                break;
+            }
+    } else if (!strcmp(op, "release")) {
+        NEED(1);
+        err = E4_ERR_NOENT;
+        for (int i = 0; i < 64; i++)
+            if (held[i].in && !strcmp(held[i].path, v[1])) {
+                e4_iput(held[i].in);
+                held[i].in = NULL;
+                err = 0;
+                break;
+            }
+    } else if (!strcmp(op, "commit")) {
+        err = e4_commit(fs);
+    } else if (!strcmp(op, "crash")) {
+        _exit(0); /* power cut: nothing more reaches the disk */
+    } else if (!strcmp(op, "label")) {
+        err = e4_set_label(fs, n > 1 ? v[1] : "", n > 1 ? (unsigned)strlen(v[1]) : 0);
+    } else {
+        fprintf(stderr, "e4walk: unknown script command %s\n", op);
+        return E4_ERR_INVAL;
+    }
+    e4_iput(in);
+    e4_iput(victim);
+    e4_iput(dir);
+    e4_iput(dir2);
+    return err;
+}
+
+static int run_script(const char *file) {
+    FILE *f = strcmp(file, "-") ? fopen(file, "r") : stdin;
+    if (!f) {
+        perror(file);
+        return 2;
+    }
+    char line[8192];
+    int lineno = 0, rc = 0;
+    const char *expect = NULL;
+    /* "@ LINE" after each line done: a crash test learns how far a run got */
+    bool trace = getenv("E4_TRACE_LINES") != NULL;
+    if (trace)
+        setvbuf(stdout, NULL, _IOLBF, 0);
+    char expbuf[32];
+    while (fgets(line, sizeof(line), f)) {
+        lineno++;
+        if (!strncmp(line, "expect ", 7)) {
+            snprintf(expbuf, sizeof(expbuf), "%.31s", line + 7);
+            expbuf[strcspn(expbuf, " \t\r\n")] = 0;
+            expect = expbuf;
+            continue;
+        }
+        bool try = !strncmp(line, "try ", 4);
+        char copy[8192];
+        memcpy(copy, line, sizeof(copy));
+        copy[strcspn(copy, "\r\n")] = 0;
+        int err = run_line(try ? line + 4 : line);
+        if (try) {
+            printf("try %d %s\n", lineno, errname(err));
+            if (trace)
+                printf("@ %d\n", lineno);
+            continue;
+        }
+        const char *got = errname(err);
+        if (expect ? strcmp(expect, got) != 0 : err != 0) {
+            fprintf(stderr, "e4walk: line %d (%s): %s (%s), expected %s\n", lineno, copy, got, e4_strerror(err),
+                    expect ? expect : "OK");
+            rc = 1;
+            break;
+        }
+        if (trace)
+            printf("@ %d\n", lineno);
+        expect = NULL;
+    }
+    for (int i = 0; i < 64; i++)
+        if (held[i].in) {
+            e4_iput(held[i].in);
+            held[i].in = NULL;
+        }
+    if (f != stdin)
+        fclose(f);
+    return rc;
+}
+
 int main(int argc, char **argv) {
     struct e4h_dev dev = {.sector = 512, .readonly = true};
     int opt;
-    while ((opt = getopt(argc, argv, "s:vq")) != -1) {
-        if (opt == 's')
+    while ((opt = getopt(argc, argv, "s:vqw")) != -1) {
+        if (opt == 'w')
+            dev.readonly = false;
+        else if (opt == 's')
             dev.sector = (uint32_t)atoi(optarg);
         else if (opt == 'v')
             e4h_log_level = 3;
@@ -445,7 +787,7 @@ int main(int argc, char **argv) {
     fuzz = !strcmp(cmd, "fuzz");
     if (fuzz)
         e4h_log_level = -1;
-    dev.fd = open(img, O_RDONLY);
+    dev.fd = open(img, dev.readonly ? O_RDONLY : O_RDWR);
     if (dev.fd < 0) {
         perror(img);
         return 2;
@@ -453,7 +795,7 @@ int main(int argc, char **argv) {
     struct stat st;
     fstat(dev.fd, &st);
     char why[128];
-    struct e4_mount_opts mo = {.readonly = true};
+    struct e4_mount_opts mo = {.readonly = dev.readonly};
     int err = e4_mount(&dev, (uint64_t)st.st_size, dev.sector, &mo, &fs, why, sizeof(why));
     if (err) {
         if (!fuzz)
@@ -520,6 +862,12 @@ int main(int argc, char **argv) {
             free(buf);
             e4_iput(in);
         }
+    } else if (!strcmp(cmd, "run") && argc - optind >= 3) {
+        if (e4_readonly(fs)) {
+            fprintf(stderr, "e4walk: mounted read-only: %s\n", why);
+            rc = 3;
+        } else
+            rc = run_script(argv[optind + 2]);
     } else if (!strcmp(cmd, "statfs")) {
         struct e4_statfs s;
         e4_statfs(fs, &s);
@@ -532,7 +880,12 @@ int main(int argc, char **argv) {
         fprintf(stderr, "e4walk: unknown command %s\n", cmd);
         rc = 2;
     }
-    e4_unmount(fs);
+    err = e4_unmount(fs);
+    if (err && !fuzz) {
+        fprintf(stderr, "e4walk: unmount: %s\n", e4_strerror(err));
+        if (!rc)
+            rc = 1;
+    }
     close(dev.fd);
     if (e4h_corruptions && !fuzz) {
         fprintf(stderr, "e4walk: %ld corruptions reported\n", e4h_corruptions);
