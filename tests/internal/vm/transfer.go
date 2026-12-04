@@ -5,6 +5,7 @@ package vm
 
 import (
 	"archive/zip"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"io/fs"
@@ -142,4 +143,42 @@ func zipTree(w io.Writer, root string) error {
 		return err
 	}
 	return zw.Close()
+}
+
+// Fetch reads a guest file (in base64 over WinRM, 8 MiB at a time: for results, not
+// for bulk data).
+func (g *Guest) Fetch(path string) ([]byte, error) {
+	var out []byte
+	for off := int64(0); ; {
+		r, err := g.PS(fmt.Sprintf("$f = [IO.File]::Open(%s, 'Open', 'Read', 'ReadWrite, Delete')\n"+
+			"$b = New-Object byte[] 8388608; [void]$f.Seek(%d, 'Begin'); $n = $f.Read($b, 0, $b.Length); $f.Close()\n"+
+			"\"N=$n\"; [Convert]::ToBase64String($b, 0, $n)", Quote(path), off), 10*time.Minute)
+		if err != nil {
+			return nil, err
+		}
+		if r.Code != 0 {
+			return nil, fmt.Errorf("reading %s: %s", path, strings.TrimSpace(r.Stderr))
+		}
+		lines := strings.SplitN(strings.TrimSpace(r.Stdout), "\n", 2)
+		var n int64
+		if _, err := fmt.Sscanf(strings.TrimSpace(lines[0]), "N=%d", &n); err != nil {
+			return nil, fmt.Errorf("reading %s: %q", path, headOf(r.Stdout, 300))
+		}
+		if n == 0 {
+			return out, nil
+		}
+		b, err := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(lines[1]), ""))
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, b...)
+		off += n
+	}
+}
+
+func headOf(s string, n int) string {
+	if len(s) > n {
+		return s[:n] + "..."
+	}
+	return s
 }

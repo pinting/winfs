@@ -98,3 +98,53 @@ func MBRPartition(path string, n, sector int) (int64, int64, error) {
 	}
 	return lba * int64(sector), cnt * int64(sector), nil
 }
+
+// MBRLogicalDisk makes an MBR disk image whose partitions are logical partitions in an
+// extended partition (type 0x0F, the first primary entry), each preceded by its EBR one
+// MiB before it; returns the partitions' byte offsets. Windows numbers them from 1.
+func MBRLogicalDisk(path string, parts []Part, size int64, sector int) ([]int64, error) {
+	if err := Sparse(path, size); err != nil {
+		return nil, err
+	}
+	le := binary.LittleEndian
+	entry := func(b []byte, typ byte, lba, n int64) {
+		copy(b[1:4], []byte{0xfe, 0xff, 0xff})
+		b[4] = typ
+		copy(b[5:8], []byte{0xfe, 0xff, 0xff})
+		le.PutUint32(b[8:], uint32(lba))
+		le.PutUint32(b[12:], uint32(n))
+	}
+	s := int64(sector)
+	extStart := MiB
+	pos := extStart
+	var offs []int64
+	type ebr struct{ at, part, next int64 }
+	var ebrs []ebr
+	for _, p := range parts {
+		start := pos + MiB
+		offs = append(offs, start)
+		if err := CopyRegion(p.Source, 0, path, start, p.Size, false); err != nil {
+			return nil, err
+		}
+		ebrs = append(ebrs, ebr{at: pos, part: start})
+		pos = start + (p.Size+MiB-1)/MiB*MiB
+	}
+	for i, e := range ebrs {
+		b := make([]byte, 512)
+		entry(b[446:], parts[i].MBR, (e.part-e.at)/s, parts[i].Size/s)
+		if i+1 < len(ebrs) {
+			next := ebrs[i+1]
+			end := next.part + (parts[i+1].Size+MiB-1)/MiB*MiB
+			entry(b[462:], 0x05, (next.at-extStart)/s, (end-next.at)/s)
+		}
+		b[510], b[511] = 0x55, 0xaa
+		if err := WriteAt(path, e.at, b); err != nil {
+			return nil, err
+		}
+	}
+	mbr := make([]byte, 512)
+	_, _ = rand.Read(mbr[440:444])
+	entry(mbr[446:], 0x0F, extStart/s, (pos-extStart)/s)
+	mbr[510], mbr[511] = 0x55, 0xaa
+	return offs, WriteAt(path, 0, mbr)
+}

@@ -109,6 +109,7 @@ func (c *Ctx) cleanup() []string {
 	if !strings.Contains(out, "STOPPED") {
 		problems = append(problems, "the idle driver didn't unload (leaked device object?): "+strings.TrimSpace(out))
 	}
+	problems = append(problems, c.ext4Cleanup()...)
 	for _, s := range c.caches {
 		s.Stop()
 	}

@@ -44,6 +44,9 @@ type Ctx struct {
 	Stack Stack         // what is under it (fs layer)
 	G     *vm.Guest     // the administrator's guest session
 	Seed  uint64        // the test's own seed (derived from the run's)
+	// Ext4ExpectCorruption: the test mounts damaged ext4 images, so WinExt4 logging
+	// corruption isn't a problem
+	Ext4ExpectCorruption bool
 
 	protected  []protected
 	caches     []*nbdcache.Server
@@ -393,6 +396,9 @@ func (c *Ctx) ExpectNoNewBugchecks(before []string) {
 
 // Chkdsk runs a read-only chkdsk of letter: (with the file system under test's tolerances).
 func (c *Ctx) Chkdsk(letter string) (bool, string) {
+	if c.FS != nil && c.FS.Caps().HostOnly {
+		return true, "chkdsk doesn't know " + c.FS.Windows()
+	}
 	out := c.PS(fmt.Sprintf(`chkdsk %s: 2>&1 | Out-String -Width 200; "CHKDSK_RC=$LASTEXITCODE"`, letter), 30*time.Minute).Stdout
 	m := regexp.MustCompile(`CHKDSK_RC=(\d+)`).FindStringSubmatch(out)
 	ok := m != nil && m[1] == "0" && strings.Contains(out, "found no problems")
@@ -415,7 +421,8 @@ func (c *Ctx) Chkdsk(letter string) (bool, string) {
 	return ok, out
 }
 
-// ExpectChkdsk fails unless chkdsk finds letter: clean.
+// ExpectChkdsk fails unless chkdsk finds letter: clean (file systems Windows can't check
+// are checked on the host, by HostCheck or HostVerify).
 func (c *Ctx) ExpectChkdsk(letter string) {
 	ok, out := c.Chkdsk(letter)
 	c.Expect(ok, "chkdsk %s: reported problems:\n%s", letter, report.Tail(out, 3000))

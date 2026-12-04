@@ -66,6 +66,9 @@ type Test struct {
 	Reboots bool
 	// LowResources: runs only in the low-resources simulation pass of a verifier run.
 	LowResources bool
+	// FSOnly: the test is about one file system (its Name()) and makes its own plain
+	// disks; it runs once, with that file system on the plain stack, when both are selected
+	FSOnly string
 }
 
 var registry []*Test
@@ -166,6 +169,9 @@ func (s Selection) Expand(lowResources bool) ([]Instance, []Skipped) {
 		}
 		for _, i := range cands {
 			if len(s.Only) > 0 && !matches(i, s.Only) || matches(i, s.Skip) {
+				continue
+			}
+			if t.FSOnly != "" && (i.FS == nil || i.FS.Name() != t.FSOnly || i.Stack != StackPlain) {
 				continue
 			}
 			switch {

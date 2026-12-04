@@ -77,6 +77,9 @@ func (c *Ctx) NewVolume(s VolumeSpec) *Volume {
 	if s.Stack == "" {
 		s.Stack = c.Stack
 	}
+	if c.FS.Caps().HostOnly {
+		s.HostMade = true // Windows can't format it
+	}
 	v := &Volume{c: c, Spec: s, Letter: c.Letter(), Stack: s.Stack}
 	name := c.Test.ID + "_" + s.ID
 	if v.Encrypted() {
@@ -92,7 +95,11 @@ func (c *Ctx) NewVolume(s VolumeSpec) *Volume {
 		if s.HostMade {
 			part := c.Path(name + "_part.img")
 			c.Must(c.FS.Mkfs(part, s.Size, s.Label, s.DiskSector, s.HostFiles), "making %s on the host", c.FS.Windows())
-			_, err := image.MBRDisk(v.Image, []image.Part{{Source: part, Size: s.Size, MBR: 0x07}}, s.Size+2*plainPartStart, s.DiskSector)
+			pt := c.FS.Caps().PartType
+			if pt == 0 {
+				pt = 0x07
+			}
+			_, err := image.MBRDisk(v.Image, []image.Part{{Source: part, Size: s.Size, MBR: pt}}, s.Size+2*plainPartStart, s.DiskSector)
 			os.Remove(part)
 			c.Must(err, "making the plain disk")
 		} else {
@@ -119,6 +126,10 @@ func (c *Ctx) NewVolume(s VolumeSpec) *Volume {
 		c.Format(v.Letter, s.Label)
 	}
 	return v
+}
+
+func (v *Volume) ownVolumes() bool {
+	return !v.Encrypted() && v.c.FS != nil && v.c.FS.Caps().OwnVolumes
 }
 
 func (v *Volume) diskOpts() DiskOpts {
@@ -150,6 +161,9 @@ func (v *Volume) Mount() {
 	if v.Encrypted() {
 		o := c.Open(v.Dev(), Passphrase, "--letter "+v.Letter)
 		v.Number, v.Output = o.Volume, o.Output
+	} else if v.ownVolumes() {
+		c.MustPS(fmt.Sprintf("Set-Disk -Number %d -IsOffline $false -ErrorAction SilentlyContinue", v.Disk), 5*time.Minute)
+		c.OwnVolumeLetter(v.Disk, 1, v.Letter)
 	} else {
 		c.MustPS(fmt.Sprintf("Set-Disk -Number %[1]d -IsOffline $false -ErrorAction SilentlyContinue\n"+
 			"$p = Get-Partition -DiskNumber %[1]d -PartitionNumber 1\n"+
@@ -168,6 +182,11 @@ func (v *Volume) Unmount() {
 		c.Close(v.Letter + ":")
 	} else {
 		c.MustPS(fmt.Sprintf("Set-Disk -Number %d -IsOffline $true", v.Disk), 5*time.Minute)
+		if v.ownVolumes() {
+			// the driver tears its volume down when the partition goes away
+			c.MustPS(fmt.Sprintf("for ($i = 0; $i -lt 60 -and (Test-Path %[1]s:\\); $i++) { Start-Sleep 1 }\n"+
+				"if (Test-Path %[1]s:\\) { throw '%[1]s: is still there with its disk offline' }", v.Letter), 5*time.Minute)
+		}
 	}
 	v.mounted = false
 }

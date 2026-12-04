@@ -35,7 +35,7 @@ func init() {
 func (e Ext4) Name() string  { return e.name }
 func (Ext4) Windows() string { return "ext4" }
 func (Ext4) Caps() Caps {
-	return Caps{Journaled: true, Sparse: true, HostFiles: true, HostOnly: true, PartType: 0x83}
+	return Caps{Journaled: true, Sparse: true, HostFiles: true, HostOnly: true, PartType: 0x83, OwnVolumes: true}
 }
 
 // Mkfs makes the file system; files (paths with / for subdirectories) are put in by

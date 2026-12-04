@@ -8,7 +8,6 @@ package ext4unit
 
 import (
 	"bufio"
-	"bytes"
 	"fmt"
 	"hash/crc32"
 	"math/rand"
@@ -22,6 +21,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"winvol.test/internal/ext4img"
 )
 
 var (
@@ -45,26 +45,13 @@ func e4walk(t *testing.T) string {
 		}
 	}
 	toolOnce.Do(func() {
-		root := repoRoot()
-		core := filepath.Join(root, "ext4", "src", "core")
-		host := filepath.Join(root, "tests", "unit", "ext4", "host")
 		dir, err := os.MkdirTemp("", "e4walk-")
 		if err != nil {
 			toolErr = err
 			return
 		}
 		toolPath = filepath.Join(dir, "e4walk")
-		args := []string{"-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer",
-			"-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-sign-compare", "-Werror", "-I" + core, "-I" + host, "-o", toolPath}
-		srcs, _ := filepath.Glob(filepath.Join(core, "*.c"))
-		hsrcs, _ := filepath.Glob(filepath.Join(host, "*.c"))
-		args = append(args, hsrcs...)
-		args = append(args, srcs...)
-		args = append(args, "-lpthread")
-		out, err := exec.Command("gcc", args...).CombinedOutput()
-		if err != nil {
-			toolErr = fmt.Errorf("building e4walk: %v\n%s", err, out)
-		}
+		toolErr = ext4img.BuildWalker(repoRoot(), toolPath, true)
 	})
 	if toolErr != nil {
 		t.Fatal(toolErr)
@@ -107,120 +94,7 @@ type entry struct {
 
 type tree map[string]*entry
 
-type opts struct {
-	longNames  int  // files with 200-byte names in "long/" (htree depth)
-	bigXattr   bool // an 8000-byte xattr (needs ea_inode)
-	noXattr    bool
-	casefold   bool // a "cf" directory for casefolding
-	smallFiles int  // files in "big/"
-}
-
-func crcOf(b []byte) string { return fmt.Sprintf("%08x", crc32.Checksum(b, castag)) }
-
-func pattern(seed, n int) []byte {
-	r := rand.New(rand.NewSource(int64(seed)))
-	b := make([]byte, n)
-	r.Read(b)
-	return b
-}
-
-// makeSource writes the tree mkfs.ext4 -d copies.
-func makeSource(t *testing.T, root string, o opts) {
-	t.Helper()
-	must := func(err error) {
-		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	write := func(p string, data []byte) {
-		t.Helper()
-		full := filepath.Join(root, p)
-		must(os.MkdirAll(filepath.Dir(full), 0o755))
-		must(os.WriteFile(full, data, 0o644))
-	}
-	must(os.MkdirAll(root, 0o755))
-	write("a.txt", []byte("hello\n"))
-	write("empty", nil)
-	write("tiny", []byte("x"))
-	write("fifty", pattern(1, 50))   // fits inline (60 bytes)
-	write("seventy", pattern(2, 70)) // doesn't
-	for i, n := range []int{511, 512, 513, 1023, 1024, 1025, 4095, 4096, 4097, 65535, 65536, 65537} {
-		write(fmt.Sprintf("sizes/s%d", n), pattern(10+i, n))
-	}
-	write("dir/sub/deep/file.bin", pattern(3, 300000))
-	write("big5m", pattern(4, 5<<20))
-	must(os.MkdirAll(filepath.Join(root, "emptydir"), 0o755))
-	// holes
-	sp := filepath.Join(root, "sparse")
-	f, err := os.Create(sp)
-	must(err)
-	_, err = f.WriteAt([]byte("start"), 0)
-	must(err)
-	_, err = f.WriteAt([]byte("middle"), 3<<20)
-	must(err)
-	_, err = f.WriteAt([]byte("end"), 10<<20)
-	must(err)
-	must(f.Close())
-	// fragmented: data in every other 4 KiB block (many extents: a deeper extent tree)
-	f, err = os.Create(filepath.Join(root, "frag"))
-	must(err)
-	for i := 0; i < 1200; i++ {
-		_, err = f.WriteAt(pattern(100+i, 4096), int64(i)*8192)
-		must(err)
-	}
-	must(f.Close())
-	// over 4 GiB, mostly a hole (triple indirect blocks with 1 KiB blocks)
-	f, err = os.Create(filepath.Join(root, "huge"))
-	must(err)
-	_, err = f.WriteAt([]byte("head"), 0)
-	must(err)
-	_, err = f.WriteAt([]byte("tail"), 5<<30)
-	must(err)
-	must(f.Close())
-	// links
-	must(os.Symlink("a.txt", filepath.Join(root, "short")))
-	must(os.Symlink(strings.Repeat("x", 100)+"/long/target/path", filepath.Join(root, "longlink")))
-	must(os.Symlink(strings.Repeat("y", 1000), filepath.Join(root, "verylonglink")))
-	must(os.Link(filepath.Join(root, "dir/sub/deep/file.bin"), filepath.Join(root, "hard")))
-	must(syscall.Mkfifo(filepath.Join(root, "fifo"), 0o640))
-	// names
-	write("ünïcødé ✓ 日本語 🎉", []byte("u"))
-	write(strings.Repeat("n", 255), []byte("255"))
-	write("UPPER", []byte("upper"))
-	write("upper", []byte("lower"))
-	write("with space.and.dots...", []byte("d"))
-	write("perm/ro", []byte("ro"))
-	must(os.Chmod(filepath.Join(root, "perm/ro"), 0o444))
-	write("perm/exec", []byte("#!/bin/sh\n"))
-	must(os.Chmod(filepath.Join(root, "perm/exec"), 0o755))
-	for i := 0; i < o.smallFiles; i++ {
-		write(fmt.Sprintf("big/file_%d", i), []byte(strconv.Itoa(i)))
-	}
-	for i := 0; i < o.longNames; i++ {
-		write(fmt.Sprintf("long/%0200d", i), nil)
-	}
-	if o.casefold {
-		write("cf/Hello.txt", []byte("hi"))
-		write("cf/STRASSE", []byte("s"))
-		write("cf/ÉCOLE", []byte("e"))
-		for i := 0; i < 400; i++ {
-			write(fmt.Sprintf("cf/Mixed_Case_%d", i), nil)
-		}
-	}
-	if !o.noXattr {
-		x := filepath.Join(root, "xattrs")
-		must(os.WriteFile(x, []byte("x"), 0o644))
-		must(syscall.Setxattr(x, "user.small", []byte("v"), 0))
-		must(syscall.Setxattr(x, "user.medium", pattern(5, 200), 0))
-		must(syscall.Setxattr(x, "user.empty", nil, 0))
-		if o.bigXattr {
-			must(syscall.Setxattr(x, "user.big", pattern(6, 8000), 0))
-		}
-		must(os.MkdirAll(filepath.Join(root, "xdir"), 0o755))
-		must(syscall.Setxattr(filepath.Join(root, "xdir"), "user.d", []byte("dir"), 0))
-	}
-}
+func crcOf(b []byte) string { return ext4img.CrcOf(b) }
 
 // expect reads the source tree as the core should see it.
 func expect(t *testing.T, root string) tree {
@@ -257,7 +131,7 @@ func expect(t *testing.T, root string) tree {
 			e.size = 0
 		}
 		if e.typ != 'l' {
-			e.xattrs = userXattrs(p)
+			e.xattrs = ext4img.UserXattrs(p)
 		}
 		out[filepath.ToSlash(rel)] = e
 		return nil
@@ -266,31 +140,6 @@ func expect(t *testing.T, root string) tree {
 		t.Fatal(err)
 	}
 	return out
-}
-
-func userXattrs(p string) string {
-	buf := make([]byte, 65536)
-	n, err := syscall.Listxattr(p, buf)
-	if err != nil || n == 0 {
-		return "-"
-	}
-	var names []string
-	for _, name := range strings.Split(string(buf[:n]), "\x00") {
-		if !strings.HasPrefix(name, "user.") {
-			continue
-		}
-		v := make([]byte, 65536)
-		vn, err := syscall.Getxattr(p, name, v)
-		if err != nil {
-			continue
-		}
-		names = append(names, fmt.Sprintf("%s=%d:%s", name, vn, crcOf(v[:vn])))
-	}
-	if len(names) == 0 {
-		return "-"
-	}
-	sort.Strings(names)
-	return strings.Join(names, ";")
 }
 
 // parse reads e4walk's manifest.
@@ -319,21 +168,7 @@ func parse(t *testing.T, out string) tree {
 	return tr
 }
 
-func userOnly(x string) string {
-	if x == "-" {
-		return x
-	}
-	var keep []string
-	for _, a := range strings.Split(x, ";") {
-		if strings.HasPrefix(a, "user.") {
-			keep = append(keep, a)
-		}
-	}
-	if len(keep) == 0 {
-		return "-"
-	}
-	return strings.Join(keep, ";")
-}
+func userOnly(x string) string { return ext4img.UserOnly(x) }
 
 func compare(t *testing.T, want, got tree) {
 	t.Helper()
@@ -410,82 +245,39 @@ func compare(t *testing.T, want, got tree) {
 // The matrix
 // ---------------------------------------------------------------------------
 
-type profile struct {
-	name   string
-	mkfs   []string
-	sizeMB int
-	sector int
-	o      opts
-	// after mkfs: debugfs -w commands, then e2fsck -fyD when rehash is set
-	debugfs []string
-	rehash  bool
-	fix     bool     // e2fsck -fy after mkfs: mkfs -d leaves quota usage and EA inode i_blocks wrong
-	tune    []string // tune2fs arguments after mkfs
-	// adjusts the expectation
-	adjust func(t *testing.T, img string, want tree)
-	// extra checks with the walker
-	check func(t *testing.T, walker, img string)
+// per-profile expectation adjustments and extra checks
+var adjusts = map[string]func(t *testing.T, img string, want tree){
+	"timestamps-devices": func(t *testing.T, img string, want tree) {
+		want["a.txt"].mtime, want["a.txt"].nsec = 1<<31, 1                              // epoch bits 01, nsec 1
+		want["tiny"].mtime, want["tiny"].nsec = -1, 0                                   // 1969
+		want["empty"].mtime, want["empty"].nsec = 0x7fffffff+3<<32, 999999999           // 2446, max nsec
+		want["null"] = &entry{typ: 'c', content: "1,3", xattrs: "-", size: 0, nsec: -1} // perms etc. from debugfs
+		want["sda"] = &entry{typ: 'b', content: "8,0", xattrs: "-", size: 0, nsec: -1}
+		want["bigdev"] = &entry{typ: 'c', content: "300,1000", xattrs: "-", size: 0, nsec: -1}
+	},
 }
 
-func profiles() []profile {
-	base := opts{smallFiles: 600}
-	withLong := base
-	withLong.longNames = 3000
-	ea := base
-	ea.bigXattr = true
-	cf := base
-	cf.casefold = true
-	return []profile{
-		{name: "default", sizeMB: 128, o: base},
-		{name: "4k-sectors", sizeMB: 128, sector: 4096, o: base},
-		{name: "1k", mkfs: []string{"-b", "1024"}, sizeMB: 128, o: base},
-		{name: "2k", mkfs: []string{"-b", "2048"}, sizeMB: 128, o: base},
-		{name: "64k", mkfs: []string{"-b", "65536"}, sizeMB: 512, o: base},
-		{name: "inode128", mkfs: []string{"-I", "128"}, sizeMB: 128, o: base},
-		{name: "inode1024", mkfs: []string{"-I", "1024"}, sizeMB: 128, o: base},
-		{name: "ext2", mkfs: []string{"-t", "ext2"}, sizeMB: 128, o: base},
-		{name: "ext2-1k", mkfs: []string{"-t", "ext2", "-b", "1024"}, sizeMB: 128, o: base},
-		{name: "ext3", mkfs: []string{"-t", "ext3"}, sizeMB: 128, o: base},
-		{name: "32bit-nocsum", mkfs: []string{"-O", "^64bit,^metadata_csum"}, sizeMB: 128, o: base},
-		{name: "noflex", mkfs: []string{"-O", "^flex_bg"}, sizeMB: 128, o: base},
-		{name: "meta_bg", mkfs: []string{"-O", "meta_bg,^resize_inode"}, sizeMB: 128, o: base},
-		{name: "bigalloc", mkfs: []string{"-O", "bigalloc", "-C", "16384"}, sizeMB: 256, o: base},
-		{name: "inline_data", mkfs: []string{"-O", "inline_data"}, sizeMB: 128, o: base},
-		{name: "nojournal", mkfs: []string{"-O", "^has_journal"}, sizeMB: 128, o: base},
-		{name: "sparse_super2", mkfs: []string{"-O", "sparse_super2"}, sizeMB: 128, o: base},
-		{name: "quota", mkfs: []string{"-O", "quota,project"}, sizeMB: 128, o: base, fix: true},
-		{name: "mmp", mkfs: []string{"-O", "mmp"}, sizeMB: 128, o: base},
-		{name: "encrypt-verity", mkfs: []string{"-O", "encrypt,verity"}, sizeMB: 128, o: base},
-		{name: "ea_inode", mkfs: []string{"-O", "ea_inode"}, sizeMB: 128, o: ea, fix: true},
-		{name: "htree-1k", mkfs: []string{"-b", "1024"}, sizeMB: 256, o: withLong, rehash: true,
-			check: checkHtreeDepth("/long", 1)},
-		{name: "htree-4k", sizeMB: 128, o: withLong, rehash: true, check: checkHtreeDepth("/long", 0)},
-		{name: "htree-tea-unsigned-nocsum", mkfs: []string{"-O", "^metadata_csum"}, sizeMB: 128, o: withLong,
-			tune: []string{"-E", "hash_alg=tea"}, debugfs: []string{"set_super_value flags 2"}, rehash: true},
-		{name: "htree-legacy", sizeMB: 128, o: withLong, tune: []string{"-E", "hash_alg=legacy"}, rehash: true},
-		{name: "casefold", mkfs: []string{"-O", "casefold"}, sizeMB: 128, o: cf,
-			debugfs: []string{"set_inode_field /cf flags 0x40000000"}, rehash: true, check: checkCasefold},
-		{name: "casefold-strict", mkfs: []string{"-O", "casefold", "-E", "encoding_flags=strict"}, sizeMB: 128, o: cf,
-			debugfs: []string{"set_inode_field /cf flags 0x40000000"}, rehash: true, check: checkCasefold},
-		{name: "timestamps-devices", sizeMB: 128, o: base, debugfs: []string{
-			"set_inode_field /a.txt mtime 0x80000000",
-			"set_inode_field /a.txt mtime_extra 0x5",
-			"set_inode_field /tiny mtime 0xffffffff",
-			"set_inode_field /tiny mtime_extra 0x0",
-			"set_inode_field /empty mtime 0x7fffffff",
-			"set_inode_field /empty mtime_extra 0xfffffffb",
-			"mknod null c 1 3",
-			"mknod sda b 8 0",
-			"mknod bigdev c 300 1000",
-		}, adjust: func(t *testing.T, img string, want tree) {
-			want["a.txt"].mtime, want["a.txt"].nsec = 1<<31, 1                              // epoch bits 01, nsec 1
-			want["tiny"].mtime, want["tiny"].nsec = -1, 0                                   // 1969
-			want["empty"].mtime, want["empty"].nsec = 0x7fffffff+3<<32, 999999999           // 2446, max nsec
-			want["null"] = &entry{typ: 'c', content: "1,3", xattrs: "-", size: 0, nsec: -1} // perms etc. from debugfs
-			want["sda"] = &entry{typ: 'b', content: "8,0", xattrs: "-", size: 0, nsec: -1}
-			want["bigdev"] = &entry{typ: 'c', content: "300,1000", xattrs: "-", size: 0, nsec: -1}
-		}},
-		{name: "journal-replay", sizeMB: 128, o: base, check: checkJournalReplay},
+var checks = map[string]func(t *testing.T, walker, img string){
+	"default":         checkNotData,
+	"htree-1k":        checkHtreeDepth("/long", 1),
+	"htree-4k":        checkHtreeDepth("/long", 0),
+	"casefold":        checkCasefold,
+	"casefold-strict": checkCasefold,
+	"journal-replay":  checkJournalReplay,
+}
+
+// checkNotData reads fast symlinks, FIFOs and devices as file data: the core must refuse
+// (their i_block holds a target or a device number, not a block map) without reporting
+// corruption.
+func checkNotData(t *testing.T, walker, img string) {
+	for _, p := range []string{"/short", "/fifo"} {
+		out, err := exec.Command(walker, img, "cat", p).CombinedOutput()
+		if err == nil && p == "/short" { // a FIFO has no data: size 0 reads nothing
+			t.Errorf("reading %s as data succeeded: %q", p, out)
+		}
+		if strings.Contains(string(out), "corrupt") {
+			t.Errorf("reading %s as data reports corruption:\n%s", p, out)
+		}
 	}
 }
 
@@ -523,24 +315,8 @@ func checkCasefold(t *testing.T, walker, img string) {
 // and the block of a.txt's inode (so its size changes); the core must replay it into
 // memory (read-only) and show the new contents; e2fsck's replay must agree.
 func checkJournalReplay(t *testing.T, walker, img string) {
-	stat := run(t, "debugfs", "-R", "stat /a.txt", img)
-	// "EXTENTS:\n(0):1234"
-	i := strings.Index(stat, "(0):")
-	if i < 0 {
-		t.Fatalf("no extent in\n%s", stat)
-	}
-	blk := strings.Fields(stat[i+4:])[0]
-	bs := strings.TrimSpace(run(t, "sh", "-c", "dumpe2fs -h "+img+" 2>/dev/null | sed -n 's/^Block size: *//p'"))
-	n, _ := strconv.Atoi(bs)
-	newData := bytes.Repeat([]byte("J"), n)
-	dataFile := img + ".blk"
-	if err := os.WriteFile(dataFile, newData, 0o644); err != nil {
+	if err := ext4img.DirtyJournal(img); err != nil {
 		t.Fatal(err)
-	}
-	run(t, "debugfs", "-w", "-R", "jo", img) // make sure the journal opens
-	run(t, "sh", "-c", fmt.Sprintf("printf 'jo\\njw -b %s %s\\njc\\n' | debugfs -w -f - %s", blk, dataFile, img))
-	if !strings.Contains(run(t, "dumpe2fs", "-h", img), "needs_recovery") {
-		t.Fatal("debugfs didn't leave a journal to recover")
 	}
 	got := run(t, walker, img, "cat", "/a.txt")
 	if got != "JJJJJJ" { // a.txt is 6 bytes
@@ -560,60 +336,30 @@ func checkJournalReplay(t *testing.T, walker, img string) {
 
 func TestImages(t *testing.T) {
 	walker := e4walk(t)
-	src := filepath.Join(t.TempDir(), "src")
-	srcCF := filepath.Join(t.TempDir(), "srccf")
-	srcLong := filepath.Join(t.TempDir(), "srclong")
-	srcEA := filepath.Join(t.TempDir(), "srcea")
-	made := map[string]bool{}
-	for _, p := range profiles() {
+	srcs := map[string]string{}
+	srcRoot := t.TempDir()
+	for _, p := range ext4img.Profiles() {
 		p := p
-		t.Run(p.name, func(t *testing.T) {
-			dir := src
-			switch {
-			case p.o.casefold:
-				dir = srcCF
-			case p.o.longNames > 0:
-				dir = srcLong
-			case p.o.bigXattr:
-				dir = srcEA
-			}
-			if !made[dir] {
-				makeSource(t, dir, p.o)
-				made[dir] = true
+		t.Run(p.Name, func(t *testing.T) {
+			dir, ok := srcs[p.SourceKey()]
+			if !ok {
+				dir = filepath.Join(srcRoot, p.SourceKey())
+				if err := ext4img.MakeSource(dir, p.O); err != nil {
+					t.Fatal(err)
+				}
+				srcs[p.SourceKey()] = dir
 			}
 			want := expect(t, dir)
 			img := filepath.Join(t.TempDir(), "fs.img")
-			if err := os.Truncate(img, 0); err != nil && !os.IsNotExist(err) {
+			if err := ext4img.Build(p, dir, img); err != nil {
 				t.Fatal(err)
 			}
-			f, err := os.Create(img)
-			if err != nil {
-				t.Fatal(err)
-			}
-			f.Truncate(int64(p.sizeMB) << 20)
-			f.Close()
-			args := append([]string{"-F", "-q", "-L", "e4test"}, p.mkfs...)
-			args = append(args, "-d", dir, img)
-			run(t, "mkfs.ext4", args...)
-			if p.fix {
-				exec.Command("e2fsck", "-fy", img).Run()
-			}
-			if p.tune != nil {
-				run(t, "tune2fs", append(p.tune, img)...)
-			}
-			for _, c := range p.debugfs {
-				run(t, "debugfs", "-w", "-R", c, img)
-			}
-			if p.rehash {
-				exec.Command("e2fsck", "-fyD", img).Run()
-			}
-			run(t, "e2fsck", "-fn", img)
-			if p.adjust != nil {
-				p.adjust(t, img, want)
+			if adjust := adjusts[p.Name]; adjust != nil {
+				adjust(t, img, want)
 			}
 			wargs := []string{img, "walk"}
-			if p.sector != 0 {
-				wargs = []string{"-s", strconv.Itoa(p.sector), img, "walk"}
+			if p.Sector != 0 {
+				wargs = []string{"-s", strconv.Itoa(p.Sector), img, "walk"}
 			}
 			out, err := exec.Command(walker, wargs...).Output()
 			if err != nil {
@@ -633,8 +379,8 @@ func TestImages(t *testing.T) {
 				}
 			}
 			compare(t, want, got)
-			if p.check != nil {
-				p.check(t, walker, img)
+			if check := checks[p.Name]; check != nil {
+				check(t, walker, img)
 			}
 		})
 	}
@@ -645,7 +391,9 @@ func TestImages(t *testing.T) {
 func TestCorrupted(t *testing.T) {
 	walker := e4walk(t)
 	src := filepath.Join(t.TempDir(), "src")
-	makeSource(t, src, opts{smallFiles: 300, noXattr: false})
+	if err := ext4img.MakeSource(src, ext4img.Opts{SmallFiles: 300}); err != nil {
+		t.Fatal(err)
+	}
 	rounds := 60
 	if s := os.Getenv("E4_FUZZ_ROUNDS"); s != "" {
 		rounds, _ = strconv.Atoi(s)

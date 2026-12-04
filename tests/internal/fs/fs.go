@@ -36,6 +36,10 @@ type Caps struct {
 	HostOnly bool
 	// PartType: the MBR partition type plain disks use (0: 0x07, NTFS/exFAT)
 	PartType byte
+	// OwnVolumes: the driver finds its volumes and gives them drive letters by itself
+	// (WinExt4's volume provider), so plain disks aren't given letters by the test: it
+	// waits for the driver's volume and moves its letter
+	OwnVolumes bool
 }
 
 // FileSystem is a file system under test.
