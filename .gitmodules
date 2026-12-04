@@ -1,3 +1,9 @@
+[submodule "btrfs"]
+	path = btrfs
+	url = git@github.com:pinting/winbtrfs.git
+[submodule "ext4"]
+	path = ext4
+	url = git@github.com:pinting/winext4.git
 [submodule "luks"]
 	path = luks
 	url = git@github.com:pinting/winluks.git
