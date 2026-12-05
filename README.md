@@ -16,9 +16,9 @@
 > **WORK IN PROGRESS**
 
 winvol is a collection of Windows storage drivers and a test environment. `make setup` installs Windows 11
-unattended into a KVM virtual machine, and an integration suite in Go drives it from
+unattended into a KVM virtual machine and an integration suite in Go drives it from
 Linux. The suite creates disks on the host, hot-plugs them into the VM, lets Windows use
-them, and checks the results on the host with independent tools.
+them and checks the results on the host with independent tools.
 
 It tests [WinLUKS](https://github.com/pinting/winluks) (the `luks/` submodule), both the
 LUKS layer on its own and NTFS and exFAT on WinLUKS or on a plain disk. The btrfs and ext4
@@ -28,8 +28,8 @@ every test.
 Huge thanks to Matt Wu and KaHo Ng ([Ext2Fsd](https://github.com/matt-wu/Ext3Fsd)),
 Grzegorz Kostka ([lwext4](https://github.com/gkostka/lwext4)), Bo Branten
 ([Ext4Fsd](https://github.com/bobranten/Ext4Fsd)), Mark Harmstone
-([WinBtrfs](https://github.com/maharmstone/btrfs)), and everyone else who worked on the
-Linux kernel, cryptsetup, and the Btrfs file system. None of this would be possible
+([WinBtrfs](https://github.com/maharmstone/btrfs)) and everyone else who worked on the
+Linux kernel, cryptsetup and the Btrfs file system. None of this would be possible
 without their work!
 
 ## Setup
@@ -63,10 +63,10 @@ make clean
 
 `build/wltest list` prints which tests a given selection will run. `build/wlvm ps "<command>"`
 runs PowerShell in the guest. `build/wlvm` can also check the VM's state, press keys, take
-screenshots, and power the VM down (see `build/wlvm --help`).
+screenshots and power the VM down (see `build/wlvm --help`).
 
 The VM's administrator account is `admin` (password `KvmTest123!`). WinRM listens on
-127.0.0.1:5985, RDP on 127.0.0.1:3389, and VNC on 127.0.0.1:5900.
+127.0.0.1:5985, RDP on 127.0.0.1:3389 and VNC on 127.0.0.1:5900.
 
 ## Licence
 
