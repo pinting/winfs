@@ -1,8 +1,6 @@
 # winvol
 
 > [!WARNING]
-> **WORK IN PROGRESS**
->
 > **Disclaimer:** This project is a mad and dangerous experiment!
 > I have never ever developed a file system in my whole life, but I
 > wanted a way to access a LUKS encrypted disk from Windows without
@@ -14,8 +12,10 @@
 > Everything is provided as is, with no warranty!
 > It may corrupt your file system! Use at your own risk!
 > Not affiliated with or endorsed by any company mentioned here.
+>
+> **WORK IN PROGRESS**
 
-winvol is a test environment for Windows storage drivers. `make setup` installs Windows 11
+winvol is a collection of Windows storage drivers and a test environment. `make setup` installs Windows 11
 unattended into a KVM virtual machine, and an integration suite in Go drives it from
 Linux. The suite creates disks on the host, hot-plugs them into the VM, lets Windows use
 them, and checks the results on the host with independent tools.

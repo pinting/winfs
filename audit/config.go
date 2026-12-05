@@ -16,7 +16,7 @@ const (
 )
 
 // ProjectConfig defines a project directory and its project-level SPDX license.
-// Paths are relative to the legal/ working directory with no absolute path fallback.
+// Paths are relative to the audit/ working directory with no absolute path fallback.
 type ProjectConfig struct {
 	Name     string
 	License  string
