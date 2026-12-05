@@ -1,0 +1,6 @@
+/bin/
+/check
+*.o
+/sim/sim_c
+/sim/sim_gen
+/sim/sim_gen.c
