@@ -13,21 +13,21 @@
 > It may corrupt your file system! Use at your own risk!
 > Not affiliated with or endorsed by any company mentioned here.
 
-A test environment for Windows storage drivers. `make setup` installs Windows 11
+winvol is a test environment for Windows storage drivers. `make setup` installs Windows 11
 unattended into a KVM virtual machine, and an integration suite in Go drives it from
-Linux: it makes disks on the host, hot-plugs them into the VM, lets Windows use them and
-checks the result on the host with independent tools.
+Linux. The suite creates disks on the host, hot-plugs them into the VM, lets Windows use
+them, and checks the results on the host with independent tools.
 
-It tests [WinLUKS](https://github.com/pinting/winluks), the submodule in `luks/`: the LUKS
-layer on its own, and NTFS and exFAT on WinLUKS or on a plain disk. The btrfs and ext4
+It tests [WinLUKS](https://github.com/pinting/winluks) (the `luks/` submodule), both the
+LUKS layer on its own and NTFS and exFAT on WinLUKS or on a plain disk. The btrfs and ext4
 drivers (`btrfs/`, `ext4/`) are next. [GOAL.md](GOAL.md) describes the environment and
 every test.
 
 Huge thanks to Matt Wu and KaHo Ng ([Ext2Fsd](https://github.com/matt-wu/Ext3Fsd)),
 Grzegorz Kostka ([lwext4](https://github.com/gkostka/lwext4)), Bo Branten
 ([Ext4Fsd](https://github.com/bobranten/Ext4Fsd)), Mark Harmstone
-([WinBtrfs](https://github.com/maharmstone/btrfs)) and all the other people who worked on
-the Linux kernel, cryptsetup and the Btrfs file system - none of this would be possible
+([WinBtrfs](https://github.com/maharmstone/btrfs)), and everyone else who worked on the
+Linux kernel, cryptsetup, and the Btrfs file system. None of this would be possible
 without their work!
 
 ## Setup
@@ -59,12 +59,12 @@ make stop       # shuts it down
 make clean
 ```
 
-`build/wltest list` shows what a selection runs. `build/wlvm ps "<command>"` runs
-PowerShell in the guest; `build/wlvm` also shows the VM's state, presses keys, takes
-screenshots and powers the VM down (`build/wlvm --help`).
+`build/wltest list` prints which tests a given selection will run. `build/wlvm ps "<command>"`
+runs PowerShell in the guest. `build/wlvm` can also check the VM's state, press keys, take
+screenshots, and power the VM down (see `build/wlvm --help`).
 
-The VM's administrator is `admin` (password `KvmTest123!`); WinRM listens on
-127.0.0.1:5985, RDP on 127.0.0.1:3389 and VNC on 127.0.0.1:5900.
+The VM's administrator account is `admin` (password `KvmTest123!`). WinRM listens on
+127.0.0.1:5985, RDP on 127.0.0.1:3389, and VNC on 127.0.0.1:5900.
 
 ## Licence
 
