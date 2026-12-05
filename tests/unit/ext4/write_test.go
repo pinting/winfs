@@ -58,6 +58,7 @@ type model struct {
 	devices bool
 	extents bool
 	nsec    bool // inodes keep nanoseconds (more than 128 bytes)
+	project bool
 }
 
 func newDir(perm uint32) *mnode {
@@ -432,7 +433,13 @@ func (m *model) gen(sc *[]string, tries *[]tryOp, base string) {
 			return
 		}
 		_, n, _ := m.lookup(p)
-		switch m.r.Intn(3) {
+		k := m.r.Intn(4)
+		if k == 3 && !m.project {
+			k = 1
+		}
+		switch k {
+		case 3: // project ids only move quota usage: no model state
+			addTry(fmt.Sprintf("chproj %s %d", p, m.r.Intn(5)), func(bool) {})
 		case 0:
 			perm := uint32(m.r.Intn(07777 + 1))
 			add(fmt.Sprintf("chmod %s %o", p, perm))
@@ -698,8 +705,6 @@ func TestWrites(t *testing.T) {
 	for _, p := range ext4img.Profiles() {
 		wp := writeProfile{p, 4, 250}
 		switch p.Name {
-		case "quota":
-			continue // quota accounting comes with its own step
 		case "mmp":
 			wp.batches = 2 // every read-write mount waits for the MMP interval
 		case "64k":
@@ -757,6 +762,7 @@ func TestWrites(t *testing.T) {
 			feat, _ := exec.Command("dumpe2fs", "-h", img).CombinedOutput()
 			m.extents = strings.Contains(string(feat), " extent")
 			m.nsec = !regexp.MustCompile(`Inode size:\s+128\n`).Match(feat)
+			m.project = strings.Contains(string(feat), " project")
 			// the image's directories hold our entries too (htree inserts into Linux's indexes)
 			for path, e := range orig {
 				if e.Typ != 'd' || strings.Count(path, "/") > 1 {

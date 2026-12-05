@@ -155,7 +155,7 @@ var writesRe = regexp.MustCompile(`(?m)^writes (\d+)$`)
 func TestCrash(t *testing.T) {
 	walker := e4walk(t)
 	names := map[string]bool{"default": true, "1k": true, "ext3": true, "bigalloc": true, "inline_data": true,
-		"meta_bg": true, "htree-4k": true, "casefold": true, "ea_inode": true, "32bit-nocsum": true, "inode128": true}
+		"meta_bg": true, "htree-4k": true, "casefold": true, "ea_inode": true, "32bit-nocsum": true, "inode128": true, "quota": true, "quota-ea": true}
 	rounds := 12
 	if v, err := strconv.Atoi(os.Getenv("CRASH_TEST_ROUNDS")); err == nil && v > 0 {
 		rounds = v
@@ -212,6 +212,7 @@ func TestCrash(t *testing.T) {
 			feat, _ := exec.Command("dumpe2fs", "-h", base).CombinedOutput()
 			m.extents = strings.Contains(string(feat), " extent")
 			m.nsec = !regexp.MustCompile(`Inode size:\s+128\n`).Match(feat)
+			m.project = strings.Contains(string(feat), " project")
 			m.root.foreign = true
 			for path, e := range orig {
 				if e.Typ != 'd' || strings.Count(path, "/") > 1 {

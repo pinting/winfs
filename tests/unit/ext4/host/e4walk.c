@@ -14,7 +14,7 @@
 // falloc P OFF LEN MODE, symlink P TARGET, mknod P c|b|p|s MAJOR MINOR, link OLD NEW,
 // unlink P, rename OLD NEW [noreplace], setxattr P NAME LEN SEED, rmxattr P NAME,
 // chmod P MODE, chown P UID GID, utime P SEC NSEC, hold P, release P, commit, crash,
-// label TEXT; "expect ERR" before a line makes it pass only if it fails with ERR (E4_ERR_*
+// chproj P ID; label TEXT; "expect ERR" before a line makes it pass only if it fails with ERR (E4_ERR_*
 // without the prefix); "try " in front of a line prints "try LINE RESULT" and goes on. Written data at file offset o is byte (o & 3) of
 // ((o >> 2) * 2654435761 ^ SEED * 40503) (little-endian).
 //
@@ -451,6 +451,7 @@ static const struct {
     {"NOTEMPTY", E4_ERR_NOTEMPTY}, {"INVAL", E4_ERR_INVAL}, {"NAMETOOLONG", E4_ERR_NAMETOOLONG},
     {"FBIG", E4_ERR_FBIG}, {"PERM", E4_ERR_PERM}, {"UNSUPP", E4_ERR_UNSUPP}, {"RANGE", E4_ERR_RANGE},
     {"NODATA", E4_ERR_NODATA}, {"MLINK", E4_ERR_MLINK}, {"ACCESS", E4_ERR_ACCESS}, {"BUSY", E4_ERR_BUSY},
+    {"DQUOT", E4_ERR_DQUOT}, {"LOOP", E4_ERR_LOOP},
 };
 
 static const char *errname(int err) {
@@ -526,6 +527,14 @@ static int op_write(const char *path, uint64_t off, uint64_t len, uint32_t seed)
         for (size_t i = 0; i < n; i++)
             p[i] = pat(seed, off + i);
         err = e4_write(in, off, p, n, &done);
+        /* a short write (a limit reached partway): the rest reports why */
+        while (!err && done && done < n) {
+            size_t more = 0;
+            err = e4_write(in, off + done, p + done, n - done, &more);
+            if (!err && !more)
+                break;
+            done += more;
+        }
         if (!err && done != n)
             err = E4_ERR_IO;
         off += n;
@@ -652,14 +661,17 @@ static int run_line(char *line) {
                 err = e4_xattr_set(in, idx, xn, strlen(xn), NULL, 0, 0);
             e4_iunlock(in);
         }
-    } else if (!strcmp(op, "chmod") || !strcmp(op, "chown") || !strcmp(op, "utime")) {
-        NEED(!strcmp(op, "chmod") ? 2 : 3);
+    } else if (!strcmp(op, "chmod") || !strcmp(op, "chown") || !strcmp(op, "utime") || !strcmp(op, "chproj")) {
+        NEED(!strcmp(op, "chmod") || !strcmp(op, "chproj") ? 2 : 3);
         err = resolve(v[1], &in);
         if (!err) {
             struct e4_setattr sa = {0};
             if (!strcmp(op, "chmod")) {
                 sa.mask = E4_SET_MODE;
                 sa.mode = (uint16_t)strtoul(v[2], NULL, 8);
+            } else if (!strcmp(op, "chproj")) {
+                sa.mask = E4_SET_PROJID;
+                sa.projid = (uint32_t)strtoul(v[2], NULL, 0);
             } else if (!strcmp(op, "chown")) {
                 sa.mask = E4_SET_UID | E4_SET_GID;
                 sa.uid = (uint32_t)strtoul(v[2], NULL, 0);

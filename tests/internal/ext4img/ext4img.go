@@ -206,6 +206,7 @@ func Profiles() []Profile {
 		{Name: "nojournal", Mkfs: []string{"-O", "^has_journal"}, SizeMB: 128, O: base},
 		{Name: "sparse_super2", Mkfs: []string{"-O", "sparse_super2"}, SizeMB: 128, O: base},
 		{Name: "quota", Mkfs: []string{"-O", "quota,project"}, SizeMB: 128, O: base, Fix: true},
+		{Name: "quota-ea", Mkfs: []string{"-O", "quota,project,ea_inode"}, SizeMB: 128, O: ea, Fix: true},
 		{Name: "mmp", Mkfs: []string{"-O", "mmp"}, SizeMB: 128, O: base},
 		{Name: "encrypt-verity", Mkfs: []string{"-O", "encrypt,verity"}, SizeMB: 128, O: base},
 		{Name: "ea_inode", Mkfs: []string{"-O", "ea_inode"}, SizeMB: 128, O: ea, Fix: true},
