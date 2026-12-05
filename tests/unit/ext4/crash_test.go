@@ -256,11 +256,16 @@ func TestCrash(t *testing.T) {
 				sc := []string{}
 				var tries []tryOp
 				snaps := []map[string]string{rm.metaSnapshot()}
+				// between the entries of one operation (create + mksym, hold + unlink) the
+				// state may be in between: those snapshots name the paths that may differ
+				// from the operation's result
+				loose := map[int]string{}
 				for len(sc) < 150 {
 					before := len(sc)
 					rm.gen(&sc, &tries, "w")
 					for j := before + 1; j < len(sc); j++ {
-						snaps = append(snaps, snaps[len(snaps)-1]) // "hold": nothing changes
+						snaps = append(snaps, snaps[len(snaps)-1])
+						loose[len(snaps)-1] = strings.Join(sc[before:], "\n")
 					}
 					if len(sc) > before {
 						snaps = append(snaps, rm.metaSnapshot())
@@ -353,6 +358,20 @@ func TestCrash(t *testing.T) {
 				match := false
 				for k := hi; k >= lo; k-- {
 					d := diffMeta(snaps[k], got)
+					if text, ok := loose[k]; ok && len(d) > 0 {
+						// the operation's result, but its own paths may still differ
+						var rest []string
+						for _, x := range diffMeta(snaps[k+1], got) {
+							path := strings.TrimPrefix(strings.TrimPrefix(x, "missing "), "unexpected ")
+							if i := strings.Index(path, ": got "); i >= 0 {
+								path = path[:i]
+							}
+							if !strings.Contains(text, path) {
+								rest = append(rest, x)
+							}
+						}
+						d = rest
+					}
 					if len(d) == 0 {
 						match = true
 						break

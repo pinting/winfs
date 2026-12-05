@@ -296,6 +296,23 @@ func (m *model) gen(sc *[]string, tries *[]tryOp, base string) {
 		}
 		add(fmt.Sprintf("symlink %s %s", join(p, name), b))
 		d.children[name] = &mnode{typ: 'l', perm: 0777, uid: 1000, gid: 1000, target: string(b), xattrs: map[string][]byte{}, names: 1}
+	case k < 55: // an empty file becomes a symlink (Windows' mklink)
+		p, d := dirOf()
+		name := m.newName(d)
+		tl := 1 + m.r.Intn(80)
+		if m.r.Intn(4) == 0 {
+			tl = 1 + m.r.Intn(m.slowLnk)
+		}
+		b := make([]byte, tl)
+		for i := range b {
+			b[i] = "klmnop/._"[m.r.Intn(9)]
+		}
+		add(fmt.Sprintf("create %s 644", join(p, name)))
+		if m.r.Intn(3) == 0 && m.extents {
+			add(fmt.Sprintf("falloc %s 0 %d 1", join(p, name), 1+m.r.Intn(5*m.bs)))
+		}
+		add(fmt.Sprintf("mksym %s %s", join(p, name), b))
+		d.children[name] = &mnode{typ: 'l', perm: 0777, uid: 1000, gid: 1000, target: string(b), xattrs: map[string][]byte{}, names: 1}
 	case k < 56: // device nodes
 		if !m.devices {
 			return

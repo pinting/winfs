@@ -14,7 +14,7 @@
 // falloc P OFF LEN MODE, symlink P TARGET, mknod P c|b|p|s MAJOR MINOR, link OLD NEW,
 // unlink P, rename OLD NEW [noreplace], setxattr P NAME LEN SEED, rmxattr P NAME,
 // chmod P MODE, chown P UID GID, utime P SEC NSEC, hold P, release P, commit, crash,
-// chproj P ID; label TEXT; "expect ERR" before a line makes it pass only if it fails with ERR (E4_ERR_*
+// chproj P ID; mksym P TARGET (an empty file becomes a symlink); label TEXT; "expect ERR" before a line makes it pass only if it fails with ERR (E4_ERR_*
 // without the prefix); "try " in front of a line prints "try LINE RESULT" and goes on. Written data at file offset o is byte (o & 3) of
 // ((o >> 2) * 2654435761 ^ SEED * 40503) (little-endian).
 //
@@ -684,6 +684,19 @@ static int run_line(char *line) {
             e4_ilock_excl(in);
             err = e4_setattr(in, &sa);
             e4_iunlock(in);
+        }
+    } else if (!strcmp(op, "mksym")) {
+        NEED(2);
+        const char *name;
+        err = resolve(v[1], &in);
+        if (!err)
+            err = split(v[1], &dir, &name);
+        if (!err) {
+            e4_ilock_excl(dir);
+            e4_ilock_excl(in);
+            err = e4_make_symlink(dir, name, strlen(name), in, v[2], strlen(v[2]));
+            e4_iunlock(in);
+            e4_iunlock(dir);
         }
     } else if (!strcmp(op, "hold")) {
         NEED(1);

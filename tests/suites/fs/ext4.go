@@ -9,6 +9,7 @@ package fs
 // APIs) and compared with what the core reads from the same image on the host (e4walk).
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math/rand"
 	"os"
@@ -248,6 +249,67 @@ func sameImage(c *harness.Ctx, img, h, what string) {
 	c.Expect(now == h, "%s: the read-only driver wrote to the disk", what)
 }
 
+// ext4In finds the ext4 file systems of a disk image (superblocks on MiB boundaries) and
+// copies each out; the copies are removed with the test's directory.
+func ext4In(c *harness.Ctx, disk string) []string {
+	f, err := os.Open(disk)
+	c.Must(err, "opening %s", disk)
+	defer f.Close()
+	st, err := f.Stat()
+	c.Must(err, "stat %s", disk)
+	var out []string
+	sb := make([]byte, 1024)
+	for off := int64(0); off+2048 <= st.Size(); off += image.MiB {
+		if _, err := f.ReadAt(sb, off+1024); err != nil {
+			break
+		}
+		if sb[56] != 0x53 || sb[57] != 0xef {
+			continue
+		}
+		bs := int64(1024) << binary.LittleEndian.Uint32(sb[24:])
+		blocks := int64(binary.LittleEndian.Uint32(sb[4:]))
+		if binary.LittleEndian.Uint32(sb[96:])&0x80 != 0 { // 64bit
+			blocks |= int64(binary.LittleEndian.Uint32(sb[0x150:])) << 32
+		}
+		size := blocks * bs
+		if bs > 65536 || size <= 0 || off+size > st.Size() {
+			continue
+		}
+		img := c.Path(fmt.Sprintf("%s_fs%d.img", filepath.Base(disk), len(out)))
+		os.Remove(img)
+		c.Must(image.CopyRegion(disk, off, img, 0, size, true), "copying the file system at %d", off)
+		out = append(out, img)
+		off += (size+image.MiB-1)/image.MiB*image.MiB - image.MiB
+	}
+	return out
+}
+
+// cleanFS checks every ext4 file system of a disk image with e2fsck -fn: consistent, and
+// (clean) left cleanly unmounted
+func cleanFS(c *harness.Ctx, disk, what string, clean bool) {
+	imgs := ext4In(c, disk)
+	c.Expect(len(imgs) > 0, "%s: no ext4 file system on the disk", what)
+	for i, img := range imgs {
+		out, err := exec.Command("e2fsck", "-fn", img).CombinedOutput()
+		c.Expect(err == nil, "%s: file system %d: e2fsck: %v\n%s", what, i, err, report.Tail(string(out), 3000))
+		if clean {
+			d, _ := exec.Command("dumpe2fs", "-h", img).CombinedOutput()
+			c.Expect(regexp.MustCompile(`Filesystem state:\s+clean`).Match(d) &&
+				!strings.Contains(string(d), "needs_recovery"), "%s: file system %d wasn't left clean:\n%s", what, i,
+				report.Head(string(d), 2000))
+		}
+		os.Remove(img)
+	}
+}
+
+// ejectClean removes a test disk safely (the volumes are dismounted cleanly) and unplugs it
+func ejectClean(c *harness.Ctx, id string) {
+	out := ejector(c, id)
+	c.Expect(strings.Contains(out, "EJECT_OK"), "safe removal of %s failed:\n%s", id, out)
+	c.Detach(id)
+	c.G.WaitDiskGone(vm.SerialOf(id), time.Minute)
+}
+
 func imageHash(c *harness.Ctx, img string) string {
 	h, err := image.FileSHA256(img)
 	c.Must(err, "hashing %s", img)
@@ -311,7 +373,6 @@ func ext4Automount(c *harness.Ctx) {
 		disk := c.Path(id + ".disk")
 		os.Remove(disk)
 		c.Must(l.make(disk), "%s: making the disk", l.what)
-		h := imageHash(c, disk)
 		n := c.Attach(id, disk, l.opts)
 		vols := ext4VolumesOn(c, n, len(l.parts), l.what)
 		letters := map[int]string{}
@@ -332,8 +393,12 @@ func ext4Automount(c *harness.Ctx) {
 					again[part].Letter(), letter)
 			}
 		}
-		c.Detach(id)
-		sameImage(c, disk, h, l.what)
+		// mounted writable: nothing should change what's there, and it must stay consistent
+		for part, w := range l.parts {
+			check(letters[part], w, fmt.Sprintf("%s, partition %d, at the end", l.what, part))
+		}
+		ejectClean(c, id)
+		cleanFS(c, disk, l.what, true)
 		os.Remove(disk)
 	}
 }
@@ -382,7 +447,7 @@ func ext4Features(c *harness.Ctx) {
 			os.Remove(p.img)
 		}
 		h := imageHash(c, disk)
-		n := c.Attach(id, disk, harness.DiskOpts{})
+		n := c.Attach(id, disk, harness.DiskOpts{ReadOnly: true})
 		vols := ext4VolumesOn(c, n, len(g), "group "+id)
 		for i, p := range g {
 			v := vols[i+1]
@@ -398,7 +463,7 @@ func ext4Features(c *harness.Ctx) {
 		_, err := image.MBRDisk(disk, []image.Part{{Source: s.p.img, Size: s.p.size, MBR: 0x83}}, diskSize([]e4part{s.p}), s.prof.Sector)
 		c.Must(err, "making %s", disk)
 		h := imageHash(c, disk)
-		n := c.Attach(id, disk, harness.DiskOpts{Sector: s.prof.Sector})
+		n := c.Attach(id, disk, harness.DiskOpts{Sector: s.prof.Sector, ReadOnly: true})
 		v := ext4VolumesOn(c, n, 1, s.p.name)[1]
 		expectManifest(c, s.p.name, wants[s.p.name], c.Ext4Walk(v.Letter()+`:\`))
 		c.Detach(id)
@@ -436,7 +501,7 @@ func ext4Names(c *harness.Ctx) {
 	_, err := image.MBRDisk(disk, []image.Part{{Source: p.img, Size: p.size, MBR: 0x83}}, diskSize([]e4part{p}), 512)
 	c.Must(err, "making the disk")
 	h := imageHash(c, disk)
-	n := c.Attach("e3", disk, harness.DiskOpts{})
+	n := c.Attach("e3", disk, harness.DiskOpts{ReadOnly: true})
 	l := ext4VolumesOn(c, n, 1, "names")[1].Letter()
 	expectManifest(c, "names", want, c.Ext4Walk(l+`:\`))
 
@@ -493,7 +558,7 @@ func ext4Links(c *harness.Ctx) {
 	_, err := image.MBRDisk(disk, []image.Part{{Source: p.img, Size: p.size, MBR: 0x83}}, diskSize([]e4part{p}), 512)
 	c.Must(err, "making the disk")
 	h := imageHash(c, disk)
-	n := c.Attach("e6", disk, harness.DiskOpts{})
+	n := c.Attach("e6", disk, harness.DiskOpts{ReadOnly: true})
 	l := ext4VolumesOn(c, n, 1, "links")[1].Letter()
 	got := c.Ext4Walk(l + `:\`)
 	for path, e := range got {
@@ -535,7 +600,7 @@ func ext4ReadOnly(c *harness.Ctx) {
 	_, err := image.MBRDisk(disk, []image.Part{{Source: p.img, Size: p.size, MBR: 0x83}}, diskSize([]e4part{p}), 512)
 	c.Must(err, "making the disk")
 	h := imageHash(c, disk)
-	n := c.Attach("e14", disk, harness.DiskOpts{})
+	n := c.Attach("e14", disk, harness.DiskOpts{ReadOnly: true})
 	l := ext4VolumesOn(c, n, 1, "read-only")[1].Letter()
 	attempts := []struct{ what, script string }{
 		{"create", `[IO.File]::Create('%[1]s:\new.txt').Close()`},
@@ -568,7 +633,6 @@ func ext4Removal(c *harness.Ctx) {
 	disk := c.Path("e15.disk")
 	_, err := image.MBRDisk(disk, []image.Part{{Source: p.img, Size: p.size, MBR: 0x83}}, diskSize([]e4part{p}), 512)
 	c.Must(err, "making the disk")
-	h := imageHash(c, disk)
 	n := c.Attach("e15", disk, harness.DiskOpts{})
 	l := ext4VolumesOn(c, n, 1, "removal")[1].Letter()
 
@@ -583,6 +647,7 @@ func ext4Removal(c *harness.Ctx) {
 	c.Expect(strings.Contains(out, "EJECT_OK"), "safe removal with nothing open failed:\n%s", out)
 	c.Detach("e15")
 	c.G.WaitDiskGone(vm.SerialOf("e15"), time.Minute)
+	cleanFS(c, disk, "after the safe removal", true)
 
 	// surprise removal with open files, a mapped section and a directory watch
 	n = c.Attach("e15", disk, harness.DiskOpts{})
@@ -600,7 +665,8 @@ func ext4Removal(c *harness.Ctx) {
 	time.Sleep(3 * time.Second)
 	c.PS(fmt.Sprintf("Get-ChildItem %s:\\ -ErrorAction SilentlyContinue | Out-Null; Get-Content %s:\\a.txt -ErrorAction SilentlyContinue | Out-Null", l, l), time.Minute)
 	c.G.Kill(pid)
-	sameImage(c, disk, h, "removal")
+	// nothing was being written: consistent (not clean: it was mounted when it went)
+	cleanFS(c, disk, "after the surprise removal", false)
 }
 
 // holdRead keeps a file open for reading in a guest process (HoldOpen opens for writing).
@@ -653,7 +719,7 @@ func ext4Corrupt(c *harness.Ctx) {
 		disk := gptDisk(c, id, parts, "8300")
 		h := imageHash(c, disk)
 		before := c.Bugchecks()
-		n := c.Attach(id, disk, harness.DiskOpts{})
+		n := c.Attach(id, disk, harness.DiskOpts{ReadOnly: true})
 		time.Sleep(10 * time.Second) // the provider probes every partition
 		vols := map[int]harness.Ext4Volume{}
 		for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(3 * time.Second) {
