@@ -1,4 +1,4 @@
-winvol - A collection of Windows drivers and KVM test suite for LUKS, ext4 and Btrfs.
+winvol - A collection of Windows drivers and a KVM test suite for LUKS, ext4 and Btrfs.
 Copyright (C) 2026 Dénes Tornyi
 
 winvol is free software: you can redistribute it and/or modify it under the terms of the
