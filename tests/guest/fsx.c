@@ -86,8 +86,13 @@ static uint64_t gen_u64(uint64_t seed, uint64_t stream) {
     return rng_next(&r);
 }
 
+static void dump_history(void);
+static uint64_t printf_ctx_off, printf_ctx_len;  /* the last write, for failure reports */
+
 static void die(const char* what) {
-    printf("FAIL %s: error %lu\n", what, GetLastError());
+    printf("FAIL %s: error %lu (last write at %llu+%llu)\n", what, GetLastError(), (unsigned long long)printf_ctx_off,
+           (unsigned long long)printf_ctx_len);
+    dump_history();
     fflush(stdout);
     exit(2);
 }
@@ -111,6 +116,8 @@ static void pwrite_all(HANDLE h, uint64_t off, const uint8_t* buf, size_t len, c
     if (!SetFilePointerEx(h, li, NULL, FILE_BEGIN))
         die(what);
 
+    printf_ctx_off = off;
+    printf_ctx_len = len;
     write_all(h, buf, len, what);
 }
 

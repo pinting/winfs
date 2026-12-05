@@ -455,6 +455,11 @@ func ext4Features(c *harness.Ctx) {
 		}
 		c.Detach(id)
 		sameImage(c, disk, h, "group "+id)
+		var names []string
+		for _, p := range g {
+			names = append(names, p.name)
+		}
+		writeAndCheck(c, id, disk, harness.DiskOpts{}, names)
 		os.Remove(disk)
 	}
 	for i, s := range special {
@@ -468,8 +473,73 @@ func ext4Features(c *harness.Ctx) {
 		expectManifest(c, s.p.name, wants[s.p.name], c.Ext4Walk(v.Letter()+`:\`))
 		c.Detach(id)
 		sameImage(c, disk, h, s.p.name)
+		writeAndCheck(c, id, disk, harness.DiskOpts{Sector: s.prof.Sector}, []string{s.p.name})
 		os.Remove(disk)
 		os.Remove(s.p.img)
+	}
+}
+
+// ext4Changes is what Windows does to each volume of the feature matrix: new files of
+// the awkward sizes, appending, renaming (case only, across directories), deep and wide
+// directories (a few hundred names: htree conversions), hard links and symlinks, sizes
+// changed both ways, deleting files and a subtree, and renaming and deleting what Linux
+// made. Errors are counted, not fatal: read-only volumes refuse all of it.
+const ext4Changes = `
+$ErrorActionPreference = 'Continue'; $errs = 0
+function T([scriptblock]$b) { try { & $b } catch { $script:errs++; "ERR " + $_.Exception.Message } }
+$v = '%[1]s:'; $r = $v + 'win'
+T { New-Item -ItemType Directory "$r\d1\d2\d3" -Force -ErrorAction Stop | Out-Null }
+$rng = New-Object Random 2026
+foreach ($n in 0, 1, 4095, 4096, 65537, 300001) { T { $b = New-Object byte[] $n; $rng.NextBytes($b); [IO.File]::WriteAllBytes("$r\f$n.bin", $b) } }
+T { [IO.File]::AppendAllText("$r\f1.bin", 'appended') }
+T { [IO.File]::WriteAllText("$r\a.txt", 'hello') }
+T { Rename-Item "$r\a.txt" 'A.TXT' -ErrorAction Stop }
+T { Move-Item "$r\A.TXT" "$r\d1\d2\d3\moved.txt" -ErrorAction Stop }
+T { cmd /c mklink /H "$r\hard.bin" "$r\f4096.bin" | Out-Null; if ($LASTEXITCODE) { throw 'mklink /H' } }
+T { cmd /c mklink "$r\sym.txt" "d1\d2\d3\moved.txt" | Out-Null; if ($LASTEXITCODE) { throw 'mklink' } }
+T { $f = [IO.File]::Open("$r\f65537.bin", 'Open', 'ReadWrite'); $f.SetLength(10000); $f.SetLength(200000); $f.Close() }
+T { 1..300 | ForEach-Object { [IO.File]::WriteAllText("$r\d1\many_$_.txt", "$_") } }
+T { 1..300 | ? { $_ %% 3 -eq 0 } | ForEach-Object { Remove-Item "$r\d1\many_$_.txt" -ErrorAction Stop } }
+T { New-Item -ItemType Directory "$r\gone\x\y" -Force -ErrorAction Stop | Out-Null; 1..20 | ForEach-Object { [IO.File]::WriteAllText("$r\gone\x\y\$_", 'z') }; Remove-Item -Recurse "$r\gone" -ErrorAction Stop }
+T { Get-ChildItem $v -File -Force | Select-Object -First 1 | Remove-Item -Force -ErrorAction Stop }
+T { Get-ChildItem $v -Directory -Force | ? { $_.Name -ne 'lost+found' -and $_.Name -ne 'win' } | Select-Object -First 1 | Rename-Item -NewName 'renamed by windows' -ErrorAction Stop }
+"ERRORS=$errs"
+`
+
+// writeAndCheck attaches a disk of feature-matrix volumes writable, changes each from
+// Windows, and after a clean removal wants every file system e2fsck clean and read by the
+// host core exactly as Windows saw it last.
+func writeAndCheck(c *harness.Ctx, id, disk string, opts harness.DiskOpts, names []string) {
+	n := c.Attach(id, disk, opts)
+	vols := ext4VolumesOn(c, n, len(names), "writing "+id)
+	seen := make([]ext4img.Tree, len(names))
+	for i, name := range names {
+		v, ok := vols[i+1]
+		c.Expect(ok, "%s: not mounted for writing", name)
+		out := c.PS(fmt.Sprintf(ext4Changes, v.Letter()), 30*time.Minute).Stdout
+		ro := c.PS(fmt.Sprintf(`(fsutil fsinfo volumeinfo %s: | Out-String) -match 'Is ReadOnly'`, v.Letter()), time.Minute).Stdout
+		if strings.Contains(ro, "True") {
+			c.Logf("%s: mounted read-only, the changes were refused", name)
+		} else {
+			c.Expect(strings.Contains(out, "ERRORS=0"), "%s: changing it from Windows failed:\n%s", name, report.Tail(out, 3000))
+		}
+		seen[i] = c.Ext4Walk(v.Letter() + `:\`)
+	}
+	ejectClean(c, id)
+	imgs := ext4In(c, disk)
+	c.Expect(len(imgs) == len(names), "%s: %d file systems on the disk, not %d", id, len(imgs), len(names))
+	for i, img := range imgs {
+		if i >= len(names) || seen[i] == nil {
+			break
+		}
+		out, err := exec.Command("e2fsck", "-fn", img).CombinedOutput()
+		c.Expect(err == nil, "%s written from Windows: e2fsck: %v\n%s", names[i], err, report.Tail(string(out), 3000))
+		host := hostManifest(c, img, max(opts.Sector, 512))
+		expectManifest(c, names[i]+" written from Windows, read by the host", seen[i], host)
+		p := compareManifests(host, seen[i])
+		c.Expect(len(p) == 0, "%s: the host reads %d differences from what Windows saw:\n%s", names[i], len(p),
+			report.Head(strings.Join(p, "\n"), 4000))
+		os.Remove(img)
 	}
 }
 

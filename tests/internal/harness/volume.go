@@ -181,6 +181,11 @@ func (v *Volume) Unmount() {
 	if v.Encrypted() {
 		c.Close(v.Letter + ":")
 	} else {
+		if v.ownVolumes() {
+			// the driver's volume isn't the partition's: Windows takes the partition away
+			// without asking it, so it's dismounted (cleanly) first
+			c.MustPS(fmt.Sprintf("fsutil volume dismount %s: | Out-Null; if ($LASTEXITCODE) { throw 'dismount failed' }", v.Letter), 5*time.Minute)
+		}
 		c.MustPS(fmt.Sprintf("Set-Disk -Number %d -IsOffline $true", v.Disk), 5*time.Minute)
 		if v.ownVolumes() {
 			// the driver tears its volume down when the partition goes away
