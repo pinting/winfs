@@ -23,6 +23,13 @@ layer on its own, and NTFS and exFAT on WinLUKS or on a plain disk. The btrfs an
 drivers (`btrfs/`, `ext4/`) are next. [GOAL.md](GOAL.md) describes the environment and
 every test.
 
+Huge thanks to Matt Wu and KaHo Ng ([Ext2Fsd](https://github.com/matt-wu/Ext3Fsd)),
+Grzegorz Kostka ([lwext4](https://github.com/gkostka/lwext4)), Bo Branten
+([Ext4Fsd](https://github.com/bobranten/Ext4Fsd)), Mark Harmstone
+([WinBtrfs](https://github.com/maharmstone/btrfs)) and all the other people who worked on
+the Linux kernel, cryptsetup and the Btrfs file system - none of this would be possible
+without their work!
+
 ## Setup
 
 ```bash
